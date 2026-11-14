@@ -1,11 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-/*
- * scx_alas: Adaptive-Boost LAS scheduler (BPF side).
- *
- * Minimal skeleton: one global vtime-ordered DSQ shared by all CPUs. Tasks
- * are ordered by p->scx.dsq_vtime, which is charged a weight-scaled slice
- * each time the task starts running. The decayed-LAS policy replaces this.
- */
 #include <scx/common.bpf.h>
 
 char _license[] SEC("license") = "GPL";

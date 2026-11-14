@@ -1,8 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 */
-/*
- * scx_alas: userspace loader. Loads and attaches the BPF scheduler, then
- * waits until SIGINT/SIGTERM or until the kernel ejects the scheduler.
- */
 #include <signal.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -50,7 +45,6 @@ restart:
 	ecode = UEI_REPORT(skel, uei);
 	scx_alas__destroy(skel);
 
-	/* The kernel asks for a restart on e.g. CPU hotplug. */
 	if (UEI_ECODE_RESTART(ecode))
 		goto restart;
 	return 0;
