@@ -1,5 +1,7 @@
 #include <scx/common.bpf.h>
 #include "decay.h"
+#include "hist.h"
+#include "scx_alas.h"
 
 char _license[] SEC("license") = "GPL";
 
@@ -22,8 +24,9 @@ volatile u64 boost_ns = 20 * NSEC_PER_MSEC;
 
 u64 nr_gen_switches;
 u64 nr_gen_postponed;
-u64 nr_urgent;
 u64 max_wait_ns;
+u64 max_scan_ns;
+u64 max_scan_tasks;
 
 UEI_DEFINE(uei);
 
@@ -34,6 +37,8 @@ static u64 gen_base;
 static u64 front[2];
 /* Last time the DSQs were scanned for overdue tasks. */
 static u64 last_scan;
+/* Kept in memory so the verifier doesn't unroll the scan loop. */
+static volatile u32 scan_walked;
 static u64 nr_running_calls;
 
 struct task_ctx {
@@ -54,9 +59,41 @@ struct {
 	__type(value, struct task_ctx);
 } task_ctxs SEC(".maps");
 
+/* Wakeup latency histogram, one copy per CPU. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, HIST_NR_BUCKETS);
+	__type(key, u32);
+	__type(value, u64);
+} lat_hist SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, ALAS_NR_STATS);
+	__type(key, u32);
+	__type(value, u64);
+} stats SEC(".maps");
+
 static struct task_ctx *lookup_task_ctx(struct task_struct *p)
 {
 	return bpf_task_storage_get(&task_ctxs, p, 0, 0);
+}
+
+static void stat_inc(u32 idx)
+{
+	u64 *cnt = bpf_map_lookup_elem(&stats, &idx);
+
+	if (cnt)
+		(*cnt)++;
+}
+
+static void record_latency(u64 lat)
+{
+	u32 idx = hist_bucket(lat);
+	u64 *cnt = bpf_map_lookup_elem(&lat_hist, &idx);
+
+	if (cnt)
+		(*cnt)++;
 }
 
 /* One DSQ per generation parity. */
@@ -175,6 +212,7 @@ s32 BPF_STRUCT_OPS(alas_select_cpu, struct task_struct *p, s32 prev_cpu,
 		if (tctx)
 			place_task(tctx, now_ns(), gen);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, 0);
+		stat_inc(ALAS_STAT_DIRECT);
 	}
 	return cpu;
 }
@@ -191,18 +229,20 @@ void BPF_STRUCT_OPS(alas_enqueue, struct task_struct *p, u64 enq_flags)
 		vtime = tctx->score;
 	}
 	scx_bpf_dsq_insert_vtime(p, gen_dsq(g), slice_ns, vtime, enq_flags);
+	stat_inc(ALAS_STAT_ENQUEUE);
 }
 
 /* Move tasks that have waited at least T_max to the URGENT DSQ. */
-static void scan_dsq(u64 dsq_id, u64 now)
+static u32 scan_dsq(u64 dsq_id, u64 now)
 {
 	struct task_struct *p;
 	struct task_ctx *tctx;
-	u32 n = 0;
+	u32 n;
 
+	scan_walked = 0;
 	bpf_for_each(scx_dsq, p, dsq_id, 0)
 	{
-		if (++n > SCAN_MAX)
+		if (++scan_walked > SCAN_MAX)
 			break;
 		tctx = lookup_task_ctx(p);
 		if (!tctx || !tctx->enq_at ||
@@ -210,23 +250,33 @@ static void scan_dsq(u64 dsq_id, u64 now)
 			continue;
 		tctx->urgent = true;
 		if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, URGENT_DSQ, 0))
-			__sync_fetch_and_add(&nr_urgent, 1);
+			stat_inc(ALAS_STAT_URGENT);
 		else
 			tctx->urgent = false;
 	}
+	n = scan_walked;
+	return n > SCAN_MAX ? SCAN_MAX : n;
 }
 
 /* Scan at most once every T_max / 2, on one CPU at a time. */
 static void scan_overdue(u64 now)
 {
 	u64 last = last_scan;
+	u64 t0, dt;
+	u32 n;
 
 	if (time_before(now, last + tmax_ns / 2))
 		return;
+
 	if (!__sync_bool_compare_and_swap(&last_scan, last, now))
 		return;
-	scan_dsq(gen_dsq(0), now);
-	scan_dsq(gen_dsq(1), now);
+	t0 = bpf_ktime_get_ns();
+	n = scan_dsq(gen_dsq(0), now) + scan_dsq(gen_dsq(1), now);
+	dt = bpf_ktime_get_ns() - t0;
+	if (dt > max_scan_ns)
+		max_scan_ns = dt;
+	if (n > max_scan_tasks)
+		max_scan_tasks = n;
 }
 
 /* Run overdue tasks first, then the lowest of prev and the two DSQ heads. */
@@ -238,6 +288,7 @@ void BPF_STRUCT_OPS(alas_dispatch, s32 cpu, struct task_struct *prev)
 	u64 g, cur, old, head = ~0ULL;
 	bool old_first;
 
+	stat_inc(ALAS_STAT_DISPATCH);
 	advance_gen(now);
 	scan_overdue(now);
 	if (scx_bpf_dsq_move_to_local(URGENT_DSQ))
@@ -264,6 +315,7 @@ void BPF_STRUCT_OPS(alas_dispatch, s32 cpu, struct task_struct *prev)
 			if (tctx->score <= head) {
 				start_run(tctx, now, g);
 				scx_bpf_task_set_slice(prev, slice_ns);
+				stat_inc(ALAS_STAT_KEEP_PREV);
 				return;
 			}
 		}
@@ -281,8 +333,9 @@ void BPF_STRUCT_OPS(alas_runnable, struct task_struct *p, u64 enq_flags)
 
 	if (!tctx)
 		return;
-	tctx->runnable_at = scx_bpf_now();
-	tctx->woke = true;
+	tctx->woke = enq_flags & SCX_ENQ_WAKEUP;
+	if (tctx->woke)
+		tctx->runnable_at = bpf_ktime_get_ns();
 }
 
 void BPF_STRUCT_OPS(alas_running, struct task_struct *p)
@@ -309,7 +362,10 @@ void BPF_STRUCT_OPS(alas_running, struct task_struct *p)
 	} else {
 		start_run(tctx, now, g);
 	}
-	tctx->woke = false;
+	if (tctx->woke) {
+		record_latency(bpf_ktime_get_ns() - tctx->runnable_at);
+		tctx->woke = false;
+	}
 
 	if (!debug)
 		return;
