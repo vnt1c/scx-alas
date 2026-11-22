@@ -176,9 +176,12 @@ restart:
 	while (!exit_req && !UEI_EXITED(skel, uei))
 		sleep(1);
 
-	printf("scx_alas: gen_switches=%llu gen_postponed=%llu\n",
+	printf("scx_alas: gen_switches=%llu gen_postponed=%llu nr_urgent=%llu "
+	       "max_wait_us=%llu\n",
 	       (unsigned long long)skel->bss->nr_gen_switches,
-	       (unsigned long long)skel->bss->nr_gen_postponed);
+	       (unsigned long long)skel->bss->nr_gen_postponed,
+	       (unsigned long long)skel->bss->nr_urgent,
+	       (unsigned long long)(skel->bss->max_wait_ns / NSEC_PER_USEC));
 	bpf_link__destroy(link);
 	ecode = UEI_REPORT(skel, uei);
 	scx_alas__destroy(skel);

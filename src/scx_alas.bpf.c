@@ -3,6 +3,8 @@
 
 char _license[] SEC("license") = "GPL";
 
+#define URGENT_DSQ  2
+#define SCAN_MAX    1024
 #define PRINT_EVERY 1000
 #define ENOMEM	    12
 
@@ -20,6 +22,8 @@ volatile u64 boost_ns = 20 * NSEC_PER_MSEC;
 
 u64 nr_gen_switches;
 u64 nr_gen_postponed;
+u64 nr_urgent;
+u64 max_wait_ns;
 
 UEI_DEFINE(uei);
 
@@ -28,6 +32,8 @@ static u64 gen;
 static u64 gen_base;
 /* Score of the last task to start running, per generation slot. */
 static u64 front[2];
+/* Last time the DSQs were scanned for overdue tasks. */
+static u64 last_scan;
 static u64 nr_running_calls;
 
 struct task_ctx {
@@ -38,6 +44,7 @@ struct task_ctx {
 	u64 enq_at;
 	bool is_new;
 	bool woke;
+	bool urgent;
 };
 
 struct {
@@ -186,7 +193,43 @@ void BPF_STRUCT_OPS(alas_enqueue, struct task_struct *p, u64 enq_flags)
 	scx_bpf_dsq_insert_vtime(p, gen_dsq(g), slice_ns, vtime, enq_flags);
 }
 
-/* Run the lowest of prev and the two DSQ heads. */
+/* Move tasks that have waited at least T_max to the URGENT DSQ. */
+static void scan_dsq(u64 dsq_id, u64 now)
+{
+	struct task_struct *p;
+	struct task_ctx *tctx;
+	u32 n = 0;
+
+	bpf_for_each(scx_dsq, p, dsq_id, 0)
+	{
+		if (++n > SCAN_MAX)
+			break;
+		tctx = lookup_task_ctx(p);
+		if (!tctx || !tctx->enq_at ||
+		    time_before(now, tctx->enq_at + tmax_ns))
+			continue;
+		tctx->urgent = true;
+		if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, URGENT_DSQ, 0))
+			__sync_fetch_and_add(&nr_urgent, 1);
+		else
+			tctx->urgent = false;
+	}
+}
+
+/* Scan at most once every T_max / 2, on one CPU at a time. */
+static void scan_overdue(u64 now)
+{
+	u64 last = last_scan;
+
+	if (time_before(now, last + tmax_ns / 2))
+		return;
+	if (!__sync_bool_compare_and_swap(&last_scan, last, now))
+		return;
+	scan_dsq(gen_dsq(0), now);
+	scan_dsq(gen_dsq(1), now);
+}
+
+/* Run overdue tasks first, then the lowest of prev and the two DSQ heads. */
 void BPF_STRUCT_OPS(alas_dispatch, s32 cpu, struct task_struct *prev)
 {
 	struct task_struct *cur_p, *old_p;
@@ -196,6 +239,10 @@ void BPF_STRUCT_OPS(alas_dispatch, s32 cpu, struct task_struct *prev)
 	bool old_first;
 
 	advance_gen(now);
+	scan_overdue(now);
+	if (scx_bpf_dsq_move_to_local(URGENT_DSQ))
+		return;
+
 	g = gen;
 	cur = gen_dsq(g);
 	old = gen_dsq(g + 1);
@@ -241,12 +288,27 @@ void BPF_STRUCT_OPS(alas_runnable, struct task_struct *p, u64 enq_flags)
 void BPF_STRUCT_OPS(alas_running, struct task_struct *p)
 {
 	struct task_ctx *tctx = lookup_task_ctx(p);
+	u64 now = now_ns();
 	u64 g = gen;
 	u64 n;
 
 	if (!tctx)
 		return;
-	start_run(tctx, now_ns(), g);
+
+	if (tctx->enq_at) {
+		if (now > tctx->enq_at && now - tctx->enq_at > max_wait_ns)
+			max_wait_ns = now - tctx->enq_at;
+		tctx->enq_at = 0;
+	}
+
+	/* Rescued tasks don't move the front. */
+	if (tctx->urgent) {
+		tctx->urgent = false;
+		sync_task_gen(tctx, g);
+		tctx->started_at = now;
+	} else {
+		start_run(tctx, now, g);
+	}
 	tctx->woke = false;
 
 	if (!debug)
@@ -295,7 +357,10 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(alas_init)
 	ret = scx_bpf_create_dsq(gen_dsq(0), -1);
 	if (ret)
 		return ret;
-	return scx_bpf_create_dsq(gen_dsq(1), -1);
+	ret = scx_bpf_create_dsq(gen_dsq(1), -1);
+	if (ret)
+		return ret;
+	return scx_bpf_create_dsq(URGENT_DSQ, -1);
 }
 
 void BPF_STRUCT_OPS(alas_exit, struct scx_exit_info *ei)
