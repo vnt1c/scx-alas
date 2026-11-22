@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Project helper. Usage: ./xb fmt [--check]
+set -euo pipefail
+cd "$(dirname "$0")"
+
+find_clang_format() {
+	for c in clang-format clang-format-21; do
+		if command -v "$c" >/dev/null; then
+			echo "$c"
+			return
+		fi
+	done
+	echo "xb: clang-format not found (sudo apt install clang-format-21)" >&2
+	exit 1
+}
+
+cmd_fmt() {
+	local cf files
+	cf=$(find_clang_format)
+	mapfile -t files < <(git ls-files --cached --others --exclude-standard 'src/*.c' 'src/*.h')
+
+	if [[ "${1:-}" == "--check" ]]; then
+		"$cf" --dry-run --Werror "${files[@]}"
+		echo "xb: formatting OK"
+	else
+		"$cf" -i "${files[@]}"
+		echo "xb: formatted ${#files[@]} files"
+	fi
+}
+
+case "${1:-}" in
+fmt)
+	shift
+	cmd_fmt "$@"
+	;;
+*)
+	echo "usage: ./xb fmt [--check]" >&2
+	exit 1
+	;;
+esac

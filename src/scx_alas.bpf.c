@@ -2,15 +2,12 @@
 
 char _license[] SEC("license") = "GPL";
 
-/* Custom DSQ IDs must not set SCX_DSQ_FLAG_BUILTIN (bit 63). */
-#define ALAS_DSQ	0
-
-/* Print one line per this many ops.running() calls. */
-#define PRINT_EVERY	1000
+#define ALAS_DSQ    0
+#define PRINT_EVERY 1000
 
 UEI_DEFINE(uei);
 
-/* Global vtime front: the largest vtime of any task that has started running. */
+/* Largest vtime of any task that has started running. */
 static u64 vtime_now;
 static u64 nr_running_calls;
 
@@ -18,11 +15,8 @@ void BPF_STRUCT_OPS(alas_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	u64 vtime = p->scx.dsq_vtime;
 
-	/*
-	 * A task that slept for a long time (or a new task, vtime 0) would
-	 * otherwise run far ahead of everyone else. Limit its credit to one
-	 * slice behind the current front.
-	 */
+	/* Clamp a CPU's vtime to one to at most one slice behind vtime_now.
+	 * Prevents long-sleeping tasks from hogging a CPU.*/
 	if (time_before(vtime, vtime_now - SCX_SLICE_DFL))
 		vtime = vtime_now - SCX_SLICE_DFL;
 
@@ -41,16 +35,13 @@ void BPF_STRUCT_OPS(alas_running, struct task_struct *p)
 	if (time_before(vtime_now, p->scx.dsq_vtime))
 		vtime_now = p->scx.dsq_vtime;
 
-	/*
-	 * Charge a full slice up front, scaled by 1/weight. There is no
-	 * ops.stopping() yet, so this approximates actual runtime.
-	 */
+	/* Charge a full weighted slice up front until ops.stopping() exists. */
 	p->scx.dsq_vtime += scale_by_task_weight_inverse(p, SCX_SLICE_DFL);
 
 	n = __sync_fetch_and_add(&nr_running_calls, 1);
 	if (n % PRINT_EVERY == 0)
-		bpf_printk("alas: running #%llu pid=%d comm=%s",
-			   n, p->pid, p->comm);
+		bpf_printk("alas: running #%llu pid=%d comm=%s", n, p->pid,
+			   p->comm);
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(alas_init)
@@ -64,6 +55,7 @@ void BPF_STRUCT_OPS(alas_exit, struct scx_exit_info *ei)
 	UEI_RECORD(uei, ei);
 }
 
+// clang-format off
 SCX_OPS_DEFINE(alas_ops,
 	       .enqueue		= (void *)alas_enqueue,
 	       .dispatch	= (void *)alas_dispatch,
@@ -71,3 +63,4 @@ SCX_OPS_DEFINE(alas_ops,
 	       .init		= (void *)alas_init,
 	       .exit		= (void *)alas_exit,
 	       .name		= "alas");
+// clang-format on

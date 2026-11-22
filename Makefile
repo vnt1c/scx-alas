@@ -3,8 +3,7 @@ CC      := gcc
 BPFTOOL ?= bpftool
 VMLINUX_BTF ?= /sys/kernel/btf/vmlinux
 
-# Map `uname -m` to the kernel's arch names used by bpf_tracing.h's
-# __TARGET_ARCH_* macros. Override with `make ARCH=...`.
+# `uname -m` -> kernel arch name for __TARGET_ARCH_*. Override with `make ARCH=...`.
 ARCH ?= $(shell uname -m | sed -e 's/x86_64/x86/' \
 				  -e 's/aarch64.*/arm64/' \
 				  -e 's/riscv64/riscv/' \
@@ -32,9 +31,8 @@ all: $(BIN)
 $(BUILD_DIR):
 	mkdir -p $@
 
-# Generated from the running kernel's BTF only if missing; `make vmlinux`
-# forces a regenerate (after a kernel upgrade or on a new machine). Written
-# via a temp file so a failed dump doesn't leave a truncated header behind.
+# Generated only if missing; `make vmlinux` forces a regenerate. The temp file
+# keeps a failed dump from leaving a truncated header.
 vmlinux.h:
 	$(BPFTOOL) btf dump file $(VMLINUX_BTF) format c > $@.tmp
 	mv $@.tmp $@
@@ -46,8 +44,7 @@ vmlinux:
 $(BPF_OBJ): $(SRC_DIR)/scx_alas.bpf.c vmlinux.h $(wildcard include/scx/*.h) | $(BUILD_DIR)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
-# Skeleton name must be scx_alas: SCX_OPS_OPEN/LOAD/ATTACH paste it into
-# scx_alas__open() etc.
+# SCX_OPS_* macros expect the skeleton to be named scx_alas.
 $(SKEL): $(BPF_OBJ)
 	$(BPFTOOL) gen skeleton $< name scx_alas > $@
 
