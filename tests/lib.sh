@@ -85,8 +85,27 @@ stop_scheduler() {
 	LOADER_PID=
 	[[ $(cat $SYS/state) == disabled ]] || fail "state not disabled after unload"
 
-	echo "== loader output without per-interval stats ($LOG)"
-	grep -v '^stats: ' "$LOG"
+	if [[ ${QUIET:-0} != 1 ]]; then
+		echo "== loader output without per-interval stats ($LOG)"
+		grep -v '^stats: ' "$LOG"
+	fi
+}
+
+schbench_pct() {
+	awk -v pct="$2" '
+		/Latencies/ { w = /Wakeup/; next }
+		w && index($0, pct "th:") { sub(".*" pct "th: *", ""); v = $1 }
+		END { print v }' "$1"
+}
+
+find_schbench() {
+	local home
+	home=$(getent passwd "${SUDO_USER:-$USER}" | cut -d: -f6)
+	SCHBENCH=${SCHBENCH:-$home/src/schbench/schbench}
+	if [[ ! -x $SCHBENCH ]]; then
+		echo "$SCHBENCH not found; set SCHBENCH=/path/to/schbench"
+		exit 2
+	fi
 }
 
 finish() {

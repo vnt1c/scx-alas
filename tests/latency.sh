@@ -2,14 +2,9 @@
 set -u
 source "$(dirname "$0")/lib.sh"
 
-USER_HOME=$(getent passwd "${SUDO_USER:-$USER}" | cut -d: -f6)
-SCHBENCH=${SCHBENCH:-$USER_HOME/src/schbench/schbench}
 RUN_SECS=${RUN_SECS:-30}
 
-if [[ ! -x $SCHBENCH ]]; then
-	echo "$SCHBENCH not found; set SCHBENCH=/path/to/schbench"
-	exit 2
-fi
+find_schbench
 
 start_scheduler "$@"
 
@@ -21,16 +16,8 @@ check_attached "after schbench"
 
 stop_scheduler
 
-schbench_pct() {
-	awk -v pct="$1" '
-		/Wakeup Latencies/ { w = 1; next }
-		w && index($0, pct "th:") { sub(".*" pct "th: *", ""); v = $1 }
-		w && /99\.9th:/ { w = 0 }
-		END { print v }' "$OUT"
-}
-
-SCH_P50=$(schbench_pct 50.0)
-SCH_P99=$(schbench_pct 99.0)
+SCH_P50=$(schbench_pct "$OUT" 50.0)
+SCH_P99=$(schbench_pct "$OUT" 99.0)
 SAMPLES=$(grep -o 'total samples=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 OUR_P50=$(grep -o 'p50_us=[0-9.]*' "$LOG" | tail -1 | cut -d= -f2)
 OUR_P99=$(grep -o 'p99_us=[0-9.]*' "$LOG" | tail -1 | cut -d= -f2)
