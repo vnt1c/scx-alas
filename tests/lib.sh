@@ -1,5 +1,6 @@
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-BIN="$ROOT/build/scx_alas"
+BIN=${BIN:-$ROOT/build/scx_alas}
+OPS_NAME=${OPS_NAME:-alas}
 SYS=/sys/kernel/sched_ext
 
 LOG=
@@ -28,8 +29,8 @@ check_attached() {
 	local when=$1
 	[[ $(cat $SYS/state) == enabled ]] ||
 		fail "$when: state is '$(cat $SYS/state)', expected enabled"
-	[[ $(cat $SYS/root/ops 2>/dev/null) == alas ]] ||
-		fail "$when: root/ops is not 'alas'"
+	[[ $(cat $SYS/root/ops 2>/dev/null) == "$OPS_NAME" ]] ||
+		fail "$when: root/ops is not '$OPS_NAME'"
 	[[ $(cat $SYS/enable_seq) == "$SEQ_ATTACHED" ]] ||
 		fail "$when: enable_seq changed (scheduler restarted)"
 	kill -0 "$LOADER_PID" 2>/dev/null || fail "$when: loader exited"

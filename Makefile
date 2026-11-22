@@ -30,7 +30,7 @@ TEST_CTL   := $(BUILD_DIR)/test_ctl
 WAKER   := $(BUILD_DIR)/waker
 PROBE   := $(BUILD_DIR)/probe
 
-.PHONY: all clean vmlinux test
+.PHONY: all clean vmlinux test baselines
 all: $(BIN) $(WAKER) $(PROBE)
 
 $(BUILD_DIR):
@@ -75,6 +75,25 @@ test: $(TEST_DECAY) $(TEST_HIST) $(TEST_CTL)
 	./$(TEST_DECAY)
 	./$(TEST_HIST)
 	./$(TEST_CTL)
+
+LINUX_SRC  ?= $(HOME)/src/linux
+SIMPLE_SRC := $(LINUX_SRC)/tools/sched_ext
+BASE_DIR   := $(BUILD_DIR)/baselines
+SIMPLE_BIN := $(BASE_DIR)/scx_simple
+
+$(BASE_DIR):
+	mkdir -p $@
+
+$(BASE_DIR)/scx_simple.bpf.o: $(SIMPLE_SRC)/scx_simple.bpf.c vmlinux.h | $(BASE_DIR)
+	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
+
+$(BASE_DIR)/scx_simple.bpf.skel.h: $(BASE_DIR)/scx_simple.bpf.o
+	$(BPFTOOL) gen skeleton $< name scx_simple > $@
+
+$(SIMPLE_BIN): $(SIMPLE_SRC)/scx_simple.c $(BASE_DIR)/scx_simple.bpf.skel.h
+	$(CC) -g -O2 -Wall -I include -I $(BASE_DIR) $< -o $@ $(LDLIBS)
+
+baselines: $(SIMPLE_BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)
