@@ -19,6 +19,8 @@ const volatile u64 half_life_ns = 1000 * NSEC_PER_MSEC;
 const volatile u64 tmax_ns = 250 * NSEC_PER_MSEC;
 const volatile u32 nr_cpus = 1;
 const volatile bool no_preempt;
+/* cgroup v2 id whose wakeups also go to target_hist; 0 = none. */
+const volatile u64 target_cgid;
 const volatile bool debug;
 
 /* Wakeup head start B, can change while running. */
@@ -81,6 +83,14 @@ struct {
 	__type(value, u64);
 } lat_hist SEC(".maps");
 
+/* Same as lat_hist, but only for tasks in the target cgroup. */
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, HIST_NR_BUCKETS);
+	__type(key, u32);
+	__type(value, u64);
+} target_hist SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, ALAS_NR_STATS);
@@ -101,13 +111,22 @@ static void stat_inc(u32 idx)
 		(*cnt)++;
 }
 
-static void record_latency(u64 lat)
+static void hist_inc(void *map, u32 idx)
 {
-	u32 idx = hist_bucket(lat);
-	u64 *cnt = bpf_map_lookup_elem(&lat_hist, &idx);
+	u64 *cnt = bpf_map_lookup_elem(map, &idx);
 
 	if (cnt)
 		(*cnt)++;
+}
+
+static void record_latency(struct task_struct *p, u64 lat)
+{
+	u32 idx = hist_bucket(lat);
+
+	hist_inc(&lat_hist, idx);
+	if (target_cgid &&
+	    BPF_CORE_READ(p, cgroups, dfl_cgrp, kn, id) == target_cgid)
+		hist_inc(&target_hist, idx);
 }
 
 /* One DSQ per generation parity. */
@@ -474,7 +493,7 @@ void BPF_STRUCT_OPS(alas_running, struct task_struct *p)
 	}
 	set_cpu_run(p, tctx);
 	if (tctx->woke) {
-		record_latency(bpf_ktime_get_ns() - tctx->runnable_at);
+		record_latency(p, bpf_ktime_get_ns() - tctx->runnable_at);
 		tctx->woke = false;
 	}
 

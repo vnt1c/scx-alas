@@ -26,6 +26,7 @@ SKEL    := $(BUILD_DIR)/scx_alas.bpf.skel.h
 BIN     := $(BUILD_DIR)/scx_alas
 TEST_DECAY := $(BUILD_DIR)/test_decay
 TEST_HIST  := $(BUILD_DIR)/test_hist
+TEST_CTL   := $(BUILD_DIR)/test_ctl
 WAKER   := $(BUILD_DIR)/waker
 PROBE   := $(BUILD_DIR)/probe
 
@@ -52,7 +53,7 @@ $(BPF_OBJ): $(SRC_DIR)/scx_alas.bpf.c $(SRC_DIR)/decay.h $(SRC_DIR)/hist.h $(SRC
 $(SKEL): $(BPF_OBJ)
 	$(BPFTOOL) gen skeleton $< name scx_alas > $@
 
-$(BIN): $(SRC_DIR)/scx_alas.c $(SRC_DIR)/hist.h $(SRC_DIR)/scx_alas.h $(SKEL)
+$(BIN): $(SRC_DIR)/scx_alas.c $(SRC_DIR)/ctl.h $(SRC_DIR)/hist.h $(SRC_DIR)/scx_alas.h $(SKEL)
 	$(CC) $(CFLAGS) $< -o $@ $(LDLIBS)
 
 $(TEST_DECAY): tests/test_decay.c $(SRC_DIR)/decay.h | $(BUILD_DIR)
@@ -67,9 +68,13 @@ $(PROBE): tests/probe.c | $(BUILD_DIR)
 $(TEST_HIST): tests/test_hist.c $(SRC_DIR)/hist.h | $(BUILD_DIR)
 	$(CC) -g -O2 -Wall -I $(SRC_DIR) $< -o $@ -lm
 
-test: $(TEST_DECAY) $(TEST_HIST)
+$(TEST_CTL): tests/test_ctl.c $(SRC_DIR)/ctl.h | $(BUILD_DIR)
+	$(CC) -g -O2 -Wall -I $(SRC_DIR) $< -o $@ -lm
+
+test: $(TEST_DECAY) $(TEST_HIST) $(TEST_CTL)
 	./$(TEST_DECAY)
 	./$(TEST_HIST)
+	./$(TEST_CTL)
 
 clean:
 	rm -rf $(BUILD_DIR)
