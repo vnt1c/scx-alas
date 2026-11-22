@@ -1,8 +1,8 @@
 #include <scx/common.bpf.h>
+#include "decay.h"
 
 char _license[] SEC("license") = "GPL";
 
-#define ALAS_DSQ    0
 #define PRINT_EVERY 1000
 #define ENOMEM	    12
 
@@ -18,14 +18,21 @@ const volatile bool debug;
 /* Wakeup head start B, can change while running. */
 volatile u64 boost_ns = 20 * NSEC_PER_MSEC;
 
+u64 nr_gen_switches;
+u64 nr_gen_postponed;
+
 UEI_DEFINE(uei);
 
-/* Score of the last task to start running; stands in for s_min. */
-static u64 vtime_now;
+/* Current generation and when generation 0 started. */
+static u64 gen;
+static u64 gen_base;
+/* Score of the last task to start running, per generation slot. */
+static u64 front[2];
 static u64 nr_running_calls;
 
 struct task_ctx {
 	u64 score;
+	u64 gen;
 	u64 runnable_at;
 	u64 started_at;
 	u64 enq_at;
@@ -45,19 +52,107 @@ static struct task_ctx *lookup_task_ctx(struct task_struct *p)
 	return bpf_task_storage_get(&task_ctxs, p, 0, 0);
 }
 
-/* New tasks start at the front; others can be at most B ahead of it. */
-static void place_task(struct task_ctx *tctx)
+/* One DSQ per generation parity. */
+static u64 gen_dsq(u64 g)
 {
-	u64 front = vtime_now;
-	u64 floor = front - boost_ns;
+	return g & 1;
+}
 
+static u64 gen_len(void)
+{
+	return GEN_SHIFT * half_life_ns;
+}
+
+static u64 now_ns(void)
+{
+	u64 now = scx_bpf_now();
+
+	if (!gen_base)
+		__sync_val_compare_and_swap(&gen_base, 0, now);
+	return now;
+}
+
+static u64 gen_elapsed(u64 now, u64 g)
+{
+	u64 start = gen_base + g * gen_len();
+
+	return now > start ? now - start : 0;
+}
+
+/* Move to a new generation once the older DSQ is empty. */
+static void advance_gen(u64 now)
+{
+	u64 g = gen;
+	u64 steps = gen_elapsed(now, g) / gen_len();
+	u64 next;
+
+	if (!steps)
+		return;
+	if (scx_bpf_dsq_nr_queued(gen_dsq(g + 1))) {
+		__sync_fetch_and_add(&nr_gen_postponed, 1);
+		return;
+	}
+	if (steps > 1 && scx_bpf_dsq_nr_queued(gen_dsq(g)))
+		steps = 1;
+
+	next = g + steps;
+	front[gen_dsq(next)] = decay_shift_gens(front[gen_dsq(g)], steps);
+	if (__sync_bool_compare_and_swap(&gen, g, next))
+		__sync_fetch_and_add(&nr_gen_switches, 1);
+}
+
+/* Bring a task's score into generation g's units. */
+static void sync_task_gen(struct task_ctx *tctx, u64 g)
+{
+	if (tctx->gen < g) {
+		tctx->score = decay_shift_gens(tctx->score, g - tctx->gen);
+		tctx->gen = g;
+	}
+}
+
+/* New tasks start at the front; others can be at most B ahead of it. */
+static void place_task(struct task_ctx *tctx, u64 now, u64 g)
+{
+	u64 fr = front[gen_dsq(g)];
+	u64 b = decay_scale_up(boost_ns, gen_elapsed(now, g), half_life_ns);
+	u64 floor = fr > b ? fr - b : 0;
+
+	sync_task_gen(tctx, g);
 	if (tctx->is_new) {
-		tctx->score = front;
+		tctx->score = fr;
+		tctx->gen = g;
 		tctx->is_new = false;
-	} else if (time_before(tctx->score, floor)) {
+	} else if (tctx->score < floor) {
 		tctx->score = floor;
 	}
-	tctx->enq_at = scx_bpf_now();
+	tctx->enq_at = now;
+}
+
+/* Charge the time run since started_at, scaled by weight and decay. */
+static void charge_task(struct task_struct *p, struct task_ctx *tctx, u64 now,
+			u64 g)
+{
+	u64 dt;
+
+	sync_task_gen(tctx, g);
+	if (!tctx->started_at || now <= tctx->started_at)
+		return;
+
+	dt = scale_by_task_weight_inverse(p, now - tctx->started_at);
+	tctx->score += decay_scale_up(dt, gen_elapsed(now, g), half_life_ns);
+	tctx->started_at = now;
+	if (tctx->score > SCORE_LIMIT)
+		scx_bpf_error("alas: score overflow pid=%d score=%llu", p->pid,
+			      tctx->score);
+}
+
+/* Start a run now and advance the front. */
+static void start_run(struct task_ctx *tctx, u64 now, u64 g)
+{
+	sync_task_gen(tctx, g);
+	tctx->started_at = now;
+	if (tctx->score > front[gen_dsq(g)])
+		front[gen_dsq(g)] = tctx->score;
 }
 
 s32 BPF_STRUCT_OPS(alas_select_cpu, struct task_struct *p, s32 prev_cpu,
@@ -71,7 +166,7 @@ s32 BPF_STRUCT_OPS(alas_select_cpu, struct task_struct *p, s32 prev_cpu,
 	if (is_idle) {
 		tctx = lookup_task_ctx(p);
 		if (tctx)
-			place_task(tctx);
+			place_task(tctx, now_ns(), gen);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, 0);
 	}
 	return cpu;
@@ -80,18 +175,57 @@ s32 BPF_STRUCT_OPS(alas_select_cpu, struct task_struct *p, s32 prev_cpu,
 void BPF_STRUCT_OPS(alas_enqueue, struct task_struct *p, u64 enq_flags)
 {
 	struct task_ctx *tctx = lookup_task_ctx(p);
-	u64 vtime = vtime_now;
+	u64 now = now_ns();
+	u64 g = gen;
+	u64 vtime = front[gen_dsq(g)];
 
 	if (tctx) {
-		place_task(tctx);
+		place_task(tctx, now, g);
 		vtime = tctx->score;
 	}
-	scx_bpf_dsq_insert_vtime(p, ALAS_DSQ, slice_ns, vtime, enq_flags);
+	scx_bpf_dsq_insert_vtime(p, gen_dsq(g), slice_ns, vtime, enq_flags);
 }
 
+/* Run the lowest of prev and the two DSQ heads. */
 void BPF_STRUCT_OPS(alas_dispatch, s32 cpu, struct task_struct *prev)
 {
-	scx_bpf_dsq_move_to_local(ALAS_DSQ);
+	struct task_struct *cur_p, *old_p;
+	struct task_ctx *tctx;
+	u64 now = now_ns();
+	u64 g, cur, old, head = ~0ULL;
+	bool old_first;
+
+	advance_gen(now);
+	g = gen;
+	cur = gen_dsq(g);
+	old = gen_dsq(g + 1);
+
+	cur_p = __COMPAT_scx_bpf_dsq_peek(cur);
+	old_p = __COMPAT_scx_bpf_dsq_peek(old);
+	old_first =
+		old_p && (!cur_p || decay_shift_gens(old_p->scx.dsq_vtime, 1) <=
+					    cur_p->scx.dsq_vtime);
+	if (old_first)
+		head = decay_shift_gens(old_p->scx.dsq_vtime, 1);
+	else if (cur_p)
+		head = cur_p->scx.dsq_vtime;
+
+	if (prev && (prev->scx.flags & SCX_TASK_QUEUED)) {
+		tctx = lookup_task_ctx(prev);
+		if (tctx) {
+			charge_task(prev, tctx, now, g);
+			if (tctx->score <= head) {
+				start_run(tctx, now, g);
+				scx_bpf_task_set_slice(prev, slice_ns);
+				return;
+			}
+		}
+	}
+
+	if (old_first && scx_bpf_dsq_move_to_local(old))
+		return;
+	if (!scx_bpf_dsq_move_to_local(cur))
+		scx_bpf_dsq_move_to_local(old);
 }
 
 void BPF_STRUCT_OPS(alas_runnable, struct task_struct *p, u64 enq_flags)
@@ -107,35 +241,31 @@ void BPF_STRUCT_OPS(alas_runnable, struct task_struct *p, u64 enq_flags)
 void BPF_STRUCT_OPS(alas_running, struct task_struct *p)
 {
 	struct task_ctx *tctx = lookup_task_ctx(p);
+	u64 g = gen;
 	u64 n;
 
 	if (!tctx)
 		return;
-	tctx->started_at = scx_bpf_now();
+	start_run(tctx, now_ns(), g);
 	tctx->woke = false;
-
-	if (time_before(vtime_now, tctx->score))
-		vtime_now = tctx->score;
 
 	if (!debug)
 		return;
 	n = __sync_fetch_and_add(&nr_running_calls, 1);
 	if (n % PRINT_EVERY == 0)
-		bpf_printk("alas: running #%llu pid=%d score=%llu", n, p->pid,
-			   tctx->score);
+		bpf_printk("alas: gen=%llu switches=%llu postponed=%llu", g,
+			   nr_gen_switches, nr_gen_postponed);
 }
 
-/* Charge the time just run, scaled by weight. */
 void BPF_STRUCT_OPS(alas_stopping, struct task_struct *p, bool runnable)
 {
 	struct task_ctx *tctx = lookup_task_ctx(p);
-	u64 now = scx_bpf_now();
+	u64 now = now_ns();
 
-	if (!tctx || !tctx->started_at)
+	advance_gen(now);
+	if (!tctx)
 		return;
-	if (time_before(tctx->started_at, now))
-		tctx->score +=
-			scale_by_task_weight_inverse(p, now - tctx->started_at);
+	charge_task(p, tctx, now, gen);
 	tctx->started_at = 0;
 }
 
@@ -154,12 +284,18 @@ s32 BPF_STRUCT_OPS(alas_init_task, struct task_struct *p,
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(alas_init)
 {
+	s32 ret;
+
 	bpf_printk("alas: init slice=%lluus half_life=%lluus tmax=%lluus",
 		   slice_ns / NSEC_PER_USEC, half_life_ns / NSEC_PER_USEC,
 		   tmax_ns / NSEC_PER_USEC);
 	bpf_printk("alas: init boost=%lluus debug=%d", boost_ns / NSEC_PER_USEC,
 		   debug);
-	return scx_bpf_create_dsq(ALAS_DSQ, -1);
+
+	ret = scx_bpf_create_dsq(gen_dsq(0), -1);
+	if (ret)
+		return ret;
+	return scx_bpf_create_dsq(gen_dsq(1), -1);
 }
 
 void BPF_STRUCT_OPS(alas_exit, struct scx_exit_info *ei)

@@ -92,8 +92,8 @@ static void parse_opts(int argc, char **argv, struct opts *o)
 			o->has_slice = true;
 			break;
 		case 'l':
-			o->half_life_us = parse_us("half-life", optarg, 1,
-						   60 * USEC_PER_SEC);
+			o->half_life_us = parse_us("half-life", optarg, 1000,
+						   10 * USEC_PER_SEC);
 			o->has_half_life = true;
 			break;
 		case 't':
@@ -176,6 +176,9 @@ restart:
 	while (!exit_req && !UEI_EXITED(skel, uei))
 		sleep(1);
 
+	printf("scx_alas: gen_switches=%llu gen_postponed=%llu\n",
+	       (unsigned long long)skel->bss->nr_gen_switches,
+	       (unsigned long long)skel->bss->nr_gen_postponed);
 	bpf_link__destroy(link);
 	ecode = UEI_REPORT(skel, uei);
 	scx_alas__destroy(skel);
