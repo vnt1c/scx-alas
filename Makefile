@@ -27,9 +27,10 @@ BIN     := $(BUILD_DIR)/scx_alas
 TEST_DECAY := $(BUILD_DIR)/test_decay
 TEST_HIST  := $(BUILD_DIR)/test_hist
 WAKER   := $(BUILD_DIR)/waker
+PROBE   := $(BUILD_DIR)/probe
 
 .PHONY: all clean vmlinux test
-all: $(BIN) $(WAKER)
+all: $(BIN) $(WAKER) $(PROBE)
 
 $(BUILD_DIR):
 	mkdir -p $@
@@ -59,6 +60,9 @@ $(TEST_DECAY): tests/test_decay.c $(SRC_DIR)/decay.h | $(BUILD_DIR)
 
 $(WAKER): tests/waker.c | $(BUILD_DIR)
 	$(CC) -g -O2 -Wall $< -o $@
+
+$(PROBE): tests/probe.c | $(BUILD_DIR)
+	$(CC) -g -O2 -Wall -pthread $< -o $@
 
 $(TEST_HIST): tests/test_hist.c $(SRC_DIR)/hist.h | $(BUILD_DIR)
 	$(CC) -g -O2 -Wall -I $(SRC_DIR) $< -o $@ -lm
