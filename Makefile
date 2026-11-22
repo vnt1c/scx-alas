@@ -18,13 +18,14 @@ BPF_CFLAGS := -target bpf -g -O2 -Wall -D__TARGET_ARCH_$(ARCH) \
 	      -I include -I include/bpf-compat -I . \
 	      -Wno-compare-distinct-pointer-types \
 	      -fms-extensions -Wno-microsoft-anon-tag
-CFLAGS     := -g -O2 -Wall -I include -I $(BUILD_DIR)
+CFLAGS     := -g -O2 -Wall -I include -I $(BUILD_DIR) -I $(SRC_DIR)
 LDLIBS     := -lbpf -lelf -lz
 
 BPF_OBJ := $(BUILD_DIR)/scx_alas.bpf.o
 SKEL    := $(BUILD_DIR)/scx_alas.bpf.skel.h
 BIN     := $(BUILD_DIR)/scx_alas
 TEST_DECAY := $(BUILD_DIR)/test_decay
+TEST_HIST  := $(BUILD_DIR)/test_hist
 WAKER   := $(BUILD_DIR)/waker
 
 .PHONY: all clean vmlinux test
@@ -43,14 +44,14 @@ vmlinux:
 	rm -f vmlinux.h
 	$(MAKE) vmlinux.h
 
-$(BPF_OBJ): $(SRC_DIR)/scx_alas.bpf.c $(SRC_DIR)/decay.h vmlinux.h $(wildcard include/scx/*.h) | $(BUILD_DIR)
+$(BPF_OBJ): $(SRC_DIR)/scx_alas.bpf.c $(SRC_DIR)/decay.h $(SRC_DIR)/hist.h $(SRC_DIR)/scx_alas.h vmlinux.h $(wildcard include/scx/*.h) | $(BUILD_DIR)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 # SCX_OPS_* macros expect the skeleton to be named scx_alas.
 $(SKEL): $(BPF_OBJ)
 	$(BPFTOOL) gen skeleton $< name scx_alas > $@
 
-$(BIN): $(SRC_DIR)/scx_alas.c $(SKEL)
+$(BIN): $(SRC_DIR)/scx_alas.c $(SRC_DIR)/hist.h $(SRC_DIR)/scx_alas.h $(SKEL)
 	$(CC) $(CFLAGS) $< -o $@ $(LDLIBS)
 
 $(TEST_DECAY): tests/test_decay.c $(SRC_DIR)/decay.h | $(BUILD_DIR)
@@ -59,8 +60,12 @@ $(TEST_DECAY): tests/test_decay.c $(SRC_DIR)/decay.h | $(BUILD_DIR)
 $(WAKER): tests/waker.c | $(BUILD_DIR)
 	$(CC) -g -O2 -Wall $< -o $@
 
-test: $(TEST_DECAY)
+$(TEST_HIST): tests/test_hist.c $(SRC_DIR)/hist.h | $(BUILD_DIR)
+	$(CC) -g -O2 -Wall -I $(SRC_DIR) $< -o $@ -lm
+
+test: $(TEST_DECAY) $(TEST_HIST)
 	./$(TEST_DECAY)
+	./$(TEST_HIST)
 
 clean:
 	rm -rf $(BUILD_DIR)
