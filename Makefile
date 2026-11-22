@@ -25,9 +25,10 @@ BPF_OBJ := $(BUILD_DIR)/scx_alas.bpf.o
 SKEL    := $(BUILD_DIR)/scx_alas.bpf.skel.h
 BIN     := $(BUILD_DIR)/scx_alas
 TEST_DECAY := $(BUILD_DIR)/test_decay
+WAKER   := $(BUILD_DIR)/waker
 
 .PHONY: all clean vmlinux test
-all: $(BIN)
+all: $(BIN) $(WAKER)
 
 $(BUILD_DIR):
 	mkdir -p $@
@@ -54,6 +55,9 @@ $(BIN): $(SRC_DIR)/scx_alas.c $(SKEL)
 
 $(TEST_DECAY): tests/test_decay.c $(SRC_DIR)/decay.h | $(BUILD_DIR)
 	$(CC) -g -O2 -Wall -I $(SRC_DIR) $< -o $@ -lm
+
+$(WAKER): tests/waker.c | $(BUILD_DIR)
+	$(CC) -g -O2 -Wall $< -o $@
 
 test: $(TEST_DECAY)
 	./$(TEST_DECAY)
