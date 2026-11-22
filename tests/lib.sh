@@ -85,8 +85,8 @@ stop_scheduler() {
 	LOADER_PID=
 	[[ $(cat $SYS/state) == disabled ]] || fail "state not disabled after unload"
 
-	echo "== loader output ($LOG)"
-	cat "$LOG"
+	echo "== loader output without per-interval stats ($LOG)"
+	grep -v '^stats: ' "$LOG"
 }
 
 finish() {
