@@ -24,8 +24,9 @@ LDLIBS     := -lbpf -lelf -lz
 BPF_OBJ := $(BUILD_DIR)/scx_alas.bpf.o
 SKEL    := $(BUILD_DIR)/scx_alas.bpf.skel.h
 BIN     := $(BUILD_DIR)/scx_alas
+TEST_DECAY := $(BUILD_DIR)/test_decay
 
-.PHONY: all clean vmlinux
+.PHONY: all clean vmlinux test
 all: $(BIN)
 
 $(BUILD_DIR):
@@ -41,7 +42,7 @@ vmlinux:
 	rm -f vmlinux.h
 	$(MAKE) vmlinux.h
 
-$(BPF_OBJ): $(SRC_DIR)/scx_alas.bpf.c vmlinux.h $(wildcard include/scx/*.h) | $(BUILD_DIR)
+$(BPF_OBJ): $(SRC_DIR)/scx_alas.bpf.c $(SRC_DIR)/decay.h vmlinux.h $(wildcard include/scx/*.h) | $(BUILD_DIR)
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@
 
 # SCX_OPS_* macros expect the skeleton to be named scx_alas.
@@ -50,6 +51,12 @@ $(SKEL): $(BPF_OBJ)
 
 $(BIN): $(SRC_DIR)/scx_alas.c $(SKEL)
 	$(CC) $(CFLAGS) $< -o $@ $(LDLIBS)
+
+$(TEST_DECAY): tests/test_decay.c $(SRC_DIR)/decay.h | $(BUILD_DIR)
+	$(CC) -g -O2 -Wall -I $(SRC_DIR) $< -o $@ -lm
+
+test: $(TEST_DECAY)
+	./$(TEST_DECAY)
 
 clean:
 	rm -rf $(BUILD_DIR)
