@@ -17,6 +17,8 @@ char _license[] SEC("license") = "GPL";
 const volatile u64 slice_ns = 20 * NSEC_PER_MSEC;
 const volatile u64 half_life_ns = 1000 * NSEC_PER_MSEC;
 const volatile u64 tmax_ns = 250 * NSEC_PER_MSEC;
+const volatile u32 nr_cpus = 1;
+const volatile bool no_preempt;
 const volatile bool debug;
 
 /* Wakeup head start B, can change while running. */
@@ -51,6 +53,18 @@ struct task_ctx {
 	bool woke;
 	bool urgent;
 };
+
+/* What each CPU is running, read by other CPUs to decide on preemption. */
+struct cpu_run {
+	u64 score;
+	u64 gen;
+	u64 started_at;
+	u64 weight;
+	bool valid;
+	bool kicked;
+};
+
+static struct cpu_run cpu_runs[ALAS_MAX_CPUS];
 
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
@@ -155,7 +169,7 @@ static void sync_task_gen(struct task_ctx *tctx, u64 g)
 }
 
 /* New tasks start at the front; others can be at most B ahead of it. */
-static void place_task(struct task_ctx *tctx, u64 now, u64 g)
+static void place_task(struct task_ctx *tctx, u64 now, u64 g, bool wakeup)
 {
 	u64 fr = front[gen_dsq(g)];
 	u64 b = decay_scale_up(boost_ns, gen_elapsed(now, g), half_life_ns);
@@ -168,7 +182,11 @@ static void place_task(struct task_ctx *tctx, u64 now, u64 g)
 		tctx->is_new = false;
 	} else if (tctx->score < floor) {
 		tctx->score = floor;
+		if (wakeup)
+			stat_inc(ALAS_STAT_CLAMPED);
 	}
+	if (wakeup)
+		stat_inc(ALAS_STAT_WAKEUP);
 	tctx->enq_at = now;
 }
 
@@ -199,6 +217,87 @@ static void start_run(struct task_ctx *tctx, u64 now, u64 g)
 		front[gen_dsq(g)] = tctx->score;
 }
 
+static struct cpu_run *cpu_run_of(s32 cpu)
+{
+	if (cpu < 0 || cpu >= ALAS_MAX_CPUS)
+		return NULL;
+	return &cpu_runs[cpu];
+}
+
+/* Record that p is now running on this CPU. */
+static void set_cpu_run(struct task_struct *p, struct task_ctx *tctx)
+{
+	struct cpu_run *cr = cpu_run_of(bpf_get_smp_processor_id());
+
+	if (!cr)
+		return;
+	cr->score = tctx->score;
+	cr->gen = tctx->gen;
+	cr->started_at = tctx->started_at;
+	cr->weight = p->scx.weight ?: 1;
+	cr->valid = true;
+}
+
+/* Score of the task running on a CPU, including time run so far. */
+static u64 cpu_run_key(struct cpu_run *cr, u64 now, u64 g)
+{
+	u64 key = cr->score;
+
+	if (cr->gen < g)
+		key = decay_shift_gens(key, g - cr->gen);
+	if (now > cr->started_at)
+		key += decay_scale_up((now - cr->started_at) * 100 / cr->weight,
+				      gen_elapsed(now, g), half_life_ns);
+	return key;
+}
+
+#define CPU_WOKEN (~0ULL)
+
+/* Running score on a CPU; 0 if p can't use it, CPU_WOKEN if it was idle. */
+static u64 check_cpu(struct task_struct *p, s32 cpu, u64 now, u64 g)
+{
+	struct cpu_run *cr = cpu_run_of(cpu);
+
+	if (!cr || !bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+		return 0;
+	if (!cr->valid) {
+		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+		stat_inc(ALAS_STAT_KICK_IDLE);
+		return CPU_WOKEN;
+	}
+	return cpu_run_key(cr, now, g);
+}
+
+/* Preempt the prev CPU or one random CPU if the waking task sorts lower. */
+static void try_preempt(struct task_struct *p, u64 key, u64 now, u64 g)
+{
+	s32 prev_cpu = scx_bpf_task_cpu(p);
+	s32 rand_cpu = nr_cpus ? bpf_get_prandom_u32() % nr_cpus : prev_cpu;
+	s32 best = prev_cpu;
+	struct cpu_run *cr;
+	u64 k_prev, k_rand = 0;
+
+	k_prev = check_cpu(p, prev_cpu, now, g);
+	if (k_prev == CPU_WOKEN)
+		return;
+	if (rand_cpu != prev_cpu) {
+		k_rand = check_cpu(p, rand_cpu, now, g);
+		if (k_rand == CPU_WOKEN)
+			return;
+	}
+	if (k_rand > k_prev) {
+		best = rand_cpu;
+		k_prev = k_rand;
+	}
+	if (key < k_prev) {
+		cr = cpu_run_of(best);
+		if (cr)
+			cr->kicked = true;
+		scx_bpf_kick_cpu(best, SCX_KICK_PREEMPT);
+		stat_inc(ALAS_STAT_KICK_PREEMPT);
+	}
+}
+
 s32 BPF_STRUCT_OPS(alas_select_cpu, struct task_struct *p, s32 prev_cpu,
 		   u64 wake_flags)
 {
@@ -210,7 +309,7 @@ s32 BPF_STRUCT_OPS(alas_select_cpu, struct task_struct *p, s32 prev_cpu,
 	if (is_idle) {
 		tctx = lookup_task_ctx(p);
 		if (tctx)
-			place_task(tctx, now_ns(), gen);
+			place_task(tctx, now_ns(), gen, true);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, 0);
 		stat_inc(ALAS_STAT_DIRECT);
 	}
@@ -225,11 +324,14 @@ void BPF_STRUCT_OPS(alas_enqueue, struct task_struct *p, u64 enq_flags)
 	u64 vtime = front[gen_dsq(g)];
 
 	if (tctx) {
-		place_task(tctx, now, g);
+		place_task(tctx, now, g, enq_flags & SCX_ENQ_WAKEUP);
 		vtime = tctx->score;
 	}
 	scx_bpf_dsq_insert_vtime(p, gen_dsq(g), slice_ns, vtime, enq_flags);
 	stat_inc(ALAS_STAT_ENQUEUE);
+
+	if (!no_preempt && (enq_flags & SCX_ENQ_WAKEUP))
+		try_preempt(p, vtime, now, g);
 }
 
 /* Move tasks that have waited at least T_max to the URGENT DSQ. */
@@ -285,9 +387,14 @@ void BPF_STRUCT_OPS(alas_dispatch, s32 cpu, struct task_struct *prev)
 	struct task_struct *cur_p, *old_p;
 	struct task_ctx *tctx;
 	u64 now = now_ns();
+	struct cpu_run *cr = cpu_run_of(cpu);
 	u64 g, cur, old, head = ~0ULL;
-	bool old_first;
+	bool old_first, kicked = false;
 
+	if (cr) {
+		kicked = cr->kicked;
+		cr->kicked = false;
+	}
 	stat_inc(ALAS_STAT_DISPATCH);
 	advance_gen(now);
 	scan_overdue(now);
@@ -314,8 +421,11 @@ void BPF_STRUCT_OPS(alas_dispatch, s32 cpu, struct task_struct *prev)
 			charge_task(prev, tctx, now, g);
 			if (tctx->score <= head) {
 				start_run(tctx, now, g);
+				set_cpu_run(prev, tctx);
 				scx_bpf_task_set_slice(prev, slice_ns);
 				stat_inc(ALAS_STAT_KEEP_PREV);
+				if (kicked)
+					stat_inc(ALAS_STAT_KICK_WASTED);
 				return;
 			}
 		}
@@ -362,6 +472,7 @@ void BPF_STRUCT_OPS(alas_running, struct task_struct *p)
 	} else {
 		start_run(tctx, now, g);
 	}
+	set_cpu_run(p, tctx);
 	if (tctx->woke) {
 		record_latency(bpf_ktime_get_ns() - tctx->runnable_at);
 		tctx->woke = false;
@@ -378,8 +489,11 @@ void BPF_STRUCT_OPS(alas_running, struct task_struct *p)
 void BPF_STRUCT_OPS(alas_stopping, struct task_struct *p, bool runnable)
 {
 	struct task_ctx *tctx = lookup_task_ctx(p);
+	struct cpu_run *cr = cpu_run_of(bpf_get_smp_processor_id());
 	u64 now = now_ns();
 
+	if (cr)
+		cr->valid = false;
 	advance_gen(now);
 	if (!tctx)
 		return;

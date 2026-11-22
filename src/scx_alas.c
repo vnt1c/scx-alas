@@ -23,6 +23,7 @@ struct opts {
 	u64 slice_us, half_life_us, tmax_us, boost_us;
 	u64 stats_interval_ms;
 	const char *csv_path;
+	bool no_preempt;
 	bool debug;
 };
 
@@ -59,9 +60,10 @@ static void usage(FILE *f, const char *prog)
 		"250000)\n"
 		"  -b, --boost US           wakeup head start B (default "
 		"20000)\n"
+		"  -P, --no-preempt         never preempt a running task on "
+		"wakeup\n"
 		"  -i, --stats-interval MS  print latency stats every MS ms, 0 "
-		"= "
-		"off (default 1000)\n"
+		"= off (default 1000)\n"
 		"  -c, --csv FILE           also write the stats as CSV to "
 		"FILE\n"
 		"  -d, --debug              periodic bpf_printk from "
@@ -103,6 +105,7 @@ static void parse_opts(int argc, char **argv, struct opts *o)
 		{"half-life", required_argument, NULL, 'l'},
 		{"tmax", required_argument, NULL, 't'},
 		{"boost", required_argument, NULL, 'b'},
+		{"no-preempt", no_argument, NULL, 'P'},
 		{"stats-interval", required_argument, NULL, 'i'},
 		{"csv", required_argument, NULL, 'c'},
 		{"debug", no_argument, NULL, 'd'},
@@ -111,7 +114,7 @@ static void parse_opts(int argc, char **argv, struct opts *o)
 	};
 	int c;
 
-	while ((c = getopt_long(argc, argv, "s:l:t:b:i:c:dh", longopts,
+	while ((c = getopt_long(argc, argv, "s:l:t:b:Pi:c:dh", longopts,
 				NULL)) != -1) {
 		switch (c) {
 		case 's':
@@ -133,6 +136,9 @@ static void parse_opts(int argc, char **argv, struct opts *o)
 			o->boost_us =
 				parse_us("boost", optarg, 0, 10 * USEC_PER_SEC);
 			o->has_boost = true;
+			break;
+		case 'P':
+			o->no_preempt = true;
 			break;
 		case 'i':
 			o->stats_interval_ms = parse_num(
@@ -171,18 +177,20 @@ static void apply_opts(struct scx_alas *skel, const struct opts *o)
 		skel->rodata->tmax_ns = o->tmax_us * NSEC_PER_USEC;
 	if (o->has_boost)
 		skel->data->boost_ns = o->boost_us * NSEC_PER_USEC;
+	skel->rodata->nr_cpus = libbpf_num_possible_cpus();
+	skel->rodata->no_preempt = o->no_preempt;
 	skel->rodata->debug = o->debug;
 }
 
 static void print_config(struct scx_alas *skel)
 {
 	printf("scx_alas: slice=%lluus half_life=%lluus tmax=%lluus "
-	       "boost=%lluus debug=%d\n",
+	       "boost=%lluus preempt=%d debug=%d\n",
 	       (unsigned long long)(skel->rodata->slice_ns / NSEC_PER_USEC),
 	       (unsigned long long)(skel->rodata->half_life_ns / NSEC_PER_USEC),
 	       (unsigned long long)(skel->rodata->tmax_ns / NSEC_PER_USEC),
 	       (unsigned long long)(skel->data->boost_ns / NSEC_PER_USEC),
-	       skel->rodata->debug);
+	       !skel->rodata->no_preempt, skel->rodata->debug);
 }
 
 static u64 now_ns(void)
@@ -234,26 +242,39 @@ static void report_window(struct scx_alas *skel, const struct snapshot *cur,
 
 	printf("stats: t=%.1fs n=%llu p50=%.1fus p99=%.1fus p999=%.1fus "
 	       "B=%lluus enq=%llu disp=%llu direct=%llu keep=%llu "
-	       "urgent=%llu\n",
+	       "urgent=%llu kick=%llu kick_idle=%llu kick_wasted=%llu "
+	       "wakeup=%llu clamped=%llu\n",
 	       t, (unsigned long long)n, p50, p99, p999,
 	       (unsigned long long)boost_us,
 	       (unsigned long long)d.stats[ALAS_STAT_ENQUEUE],
 	       (unsigned long long)d.stats[ALAS_STAT_DISPATCH],
 	       (unsigned long long)d.stats[ALAS_STAT_DIRECT],
 	       (unsigned long long)d.stats[ALAS_STAT_KEEP_PREV],
-	       (unsigned long long)d.stats[ALAS_STAT_URGENT]);
+	       (unsigned long long)d.stats[ALAS_STAT_URGENT],
+	       (unsigned long long)d.stats[ALAS_STAT_KICK_PREEMPT],
+	       (unsigned long long)d.stats[ALAS_STAT_KICK_IDLE],
+	       (unsigned long long)d.stats[ALAS_STAT_KICK_WASTED],
+	       (unsigned long long)d.stats[ALAS_STAT_WAKEUP],
+	       (unsigned long long)d.stats[ALAS_STAT_CLAMPED]);
 	fflush(stdout);
 
 	if (!csv)
 		return;
-	fprintf(csv, "%.3f,%llu,%.1f,%.1f,%.1f,%llu,%llu,%llu,%llu,%llu,%llu\n",
+	fprintf(csv,
+		"%.3f,%llu,%.1f,%.1f,%.1f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,"
+		"%llu,%llu,%llu,%llu\n",
 		t, (unsigned long long)n, p50, p99, p999,
 		(unsigned long long)boost_us,
 		(unsigned long long)d.stats[ALAS_STAT_ENQUEUE],
 		(unsigned long long)d.stats[ALAS_STAT_DISPATCH],
 		(unsigned long long)d.stats[ALAS_STAT_DIRECT],
 		(unsigned long long)d.stats[ALAS_STAT_KEEP_PREV],
-		(unsigned long long)d.stats[ALAS_STAT_URGENT]);
+		(unsigned long long)d.stats[ALAS_STAT_URGENT],
+		(unsigned long long)d.stats[ALAS_STAT_KICK_PREEMPT],
+		(unsigned long long)d.stats[ALAS_STAT_KICK_IDLE],
+		(unsigned long long)d.stats[ALAS_STAT_KICK_WASTED],
+		(unsigned long long)d.stats[ALAS_STAT_WAKEUP],
+		(unsigned long long)d.stats[ALAS_STAT_CLAMPED]);
 	fflush(csv);
 }
 
@@ -266,13 +287,20 @@ static void print_totals(struct scx_alas *skel, const struct snapshot *s)
 	       hist_quantile(s->hist, 0.99) / NSEC_PER_USEC,
 	       hist_quantile(s->hist, 0.999) / NSEC_PER_USEC);
 	printf("scx_alas: gen_switches=%llu gen_postponed=%llu nr_urgent=%llu "
-	       "max_wait_us=%llu max_scan_us=%llu max_scan_tasks=%llu\n",
+	       "max_wait_us=%llu max_scan_us=%llu max_scan_tasks=%llu "
+	       "kick_preempt=%llu kick_idle=%llu kick_wasted=%llu wakeups=%llu "
+	       "clamped=%llu\n",
 	       (unsigned long long)skel->bss->nr_gen_switches,
 	       (unsigned long long)skel->bss->nr_gen_postponed,
 	       (unsigned long long)s->stats[ALAS_STAT_URGENT],
 	       (unsigned long long)(skel->bss->max_wait_ns / NSEC_PER_USEC),
 	       (unsigned long long)(skel->bss->max_scan_ns / NSEC_PER_USEC),
-	       (unsigned long long)skel->bss->max_scan_tasks);
+	       (unsigned long long)skel->bss->max_scan_tasks,
+	       (unsigned long long)s->stats[ALAS_STAT_KICK_PREEMPT],
+	       (unsigned long long)s->stats[ALAS_STAT_KICK_IDLE],
+	       (unsigned long long)s->stats[ALAS_STAT_KICK_WASTED],
+	       (unsigned long long)s->stats[ALAS_STAT_WAKEUP],
+	       (unsigned long long)s->stats[ALAS_STAT_CLAMPED]);
 }
 
 int main(int argc, char **argv)
@@ -285,6 +313,11 @@ int main(int argc, char **argv)
 	u64 ecode, start, next;
 
 	parse_opts(argc, argv, &opts);
+	if (libbpf_num_possible_cpus() > ALAS_MAX_CPUS) {
+		fprintf(stderr, "scx_alas: %d CPUs, at most %d supported\n",
+			libbpf_num_possible_cpus(), ALAS_MAX_CPUS);
+		return 1;
+	}
 
 	if (opts.csv_path) {
 		csv = fopen(opts.csv_path, "w");
@@ -293,8 +326,10 @@ int main(int argc, char **argv)
 				opts.csv_path, strerror(errno));
 			return 1;
 		}
-		fprintf(csv, "time_s,samples,p50_us,p99_us,p999_us,boost_us,"
-			     "enqueue,dispatch,direct,keep_prev,urgent\n");
+		fprintf(csv,
+			"time_s,samples,p50_us,p99_us,p999_us,boost_us,"
+			"enqueue,dispatch,direct,keep_prev,urgent,kick_preempt,"
+			"kick_idle,kick_wasted,wakeup,clamped\n");
 	}
 
 	libbpf_set_print(libbpf_print_fn);
