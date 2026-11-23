@@ -5,8 +5,12 @@ evaluation scripts already pass in short mode on sched-vm (step 7d). Quota names
 below are from memory and may have changed. Prices are us-east-2 on-demand Linux rates from
 third-party trackers; confirm them on the AWS page in section 2 before launching.
 
-**Do this first, today:** request the vCPU quota (section 4.5). The account is new and still in
-verification, so the bare-metal request may be slow or refused. Everything else can wait for it.
+**Order and timeline.** Sign up (4.1), do the onboarding tasks (4.2), create the budget alert (4.3),
+upgrade to the Paid plan (4.4), and only then, once the account is fully active, request the vCPU
+quota (4.5). A Free-plan account asking for bare metal looks inconsistent, and a brand-new account
+is more likely to be approved for exactly what it needs (96 vCPUs). The deadline is **Dec 11**
+(18 days from Nov 23). If 96 is not approved by **Nov 30** (day 7), use whatever was granted
+(section 1: 64 -> `c7g.metal`, 32 -> `c7g.8xlarge`) instead of waiting.
 
 ## 1. Which instance
 
@@ -50,20 +54,22 @@ for its disk.
 |---|---|
 | Setup (`ec2_setup.sh`: packages, kernel source, Rust build of scx_flash, checks) | ~1.5 |
 | Short-mode pass of the whole matrix, plus checking it | ~0.5 |
-| Full matrix, 5 repeats, incl. the CPU-count runs (`run.sh --plan`: 10.2 h) | ~10.2 |
-| Rerun margin (+50%) | ~6.1 |
-| **Total** | **~18.3** |
+| Full matrix, 5 repeats, incl. the CPU-count runs (`run.sh --plan --measured results/vmfull`: 8.94 h) | ~8.9 |
+| Rerun margin (+50%) | ~4.5 |
+| **Total** | **~15.4** |
 
-| Instance | Rate | 18.3 h |
+| Instance | Rate | 15.4 h |
 |---|---|---|
-| `c7i.metal-24xl` | $4.284/h | **$78.40** |
-| `c7g.metal` | $2.32/h | $42.46 |
-| `c7g.8xlarge` | $1.156/h | $21.15 |
+| `c7i.metal-24xl` | $4.284/h | **$65.97** |
+| `c7g.metal` | $2.32/h | $35.73 |
+| `c7g.8xlarge` | $1.156/h | $17.80 |
 
 Disk: 100 GiB gp3 at $0.08/GB-month is $8.00 per month, about $0.011/h, billed while the volume
 exists (running or stopped): ~$1.30 if it lives five days. Every option fits in ~$200; the
-recommended one leaves ~$120 for a second full attempt. The kernel-build estimate inside the 9.25 h
-is a guess until the first run times a real build; `run.sh` prints the updated figure each time.
+recommended one leaves ~$130 for a second full attempt. Per-run times come from a full-mode run on
+sched-vm (`results/vmfull`; most workloads run for a fixed time, so they carry over). `kbuild` and
+`mixed` (85 of the runs, ~3.9 h) are still a guess of 162 s per run until the warm-up build on the
+instance is timed; `run.sh` prints the updated figure each time.
 
 Before launching, confirm the rate on AWS itself:
 
@@ -84,14 +90,14 @@ survives.)
 
 ## 4. Account setup, from zero
 
-Do these first: the quota increase in 4.5 can take a day or more.
+Do these in order. Nothing here costs money; billing starts only when an instance is launched (6.2).
 
 ### 4.1 Sign up
 1. Go to <https://aws.amazon.com/> and choose **Create an AWS Account**.
 2. Enter an email and account name. This creates the *root user*.
 3. Add a payment card (required even with credits) and verify your phone number.
 4. When asked for a plan, choose the **Free plan** for now; this is the one that grants the $100
-   sign-up credit. You will upgrade in 4.3.
+   sign-up credit. You will upgrade in 4.4.
 5. Sign in to the console, open your account menu (top right) → **Security credentials**, and turn
    on **MFA** for the root user.
 
@@ -101,34 +107,44 @@ Do these first: the quota increase in 4.5 can take a day or more.
    budget, and trying services such as Lambda, RDS or Bedrock.
 2. Do each task with the smallest free option it offers, and **delete whatever it created** right
    after (instance, database, function), so nothing keeps billing.
-3. The **cost budget** task doubles as your budget alert (4.4): do that one properly.
+3. The **cost budget** task doubles as your budget alert (4.3): do that one properly.
 4. Check the credits arrived: **Billing and Cost Management** → **Credits**. Note each credit's
    **expiration date** and **applicable products**, and confirm EC2 is included.
 
-### 4.3 Upgrade to the Paid plan
-Bare-metal instances are not allowed on the Free plan.
-1. **Billing and Cost Management** → look for **Upgrade plan** (or the plan banner at the top).
-2. Upgrade to the **Paid plan**. Remaining credits carry over; recheck **Credits** afterwards.
-
-### 4.4 Budget alert
+### 4.3 Budget alert
 1. **Billing and Cost Management** → **Budgets** → **Create budget** → **Cost budget**.
 2. Amount: **$150** monthly.
 3. Under the advanced or cost-aggregation options, make sure **credits are not counted** (uncheck
    "Credits"). Otherwise credits offset every charge and the budget never alerts.
 4. Alerts: email at **50%, 80% and 100% of actual cost**.
 
-### 4.5 vCPU quota increase (do this first)
-New accounts usually cannot launch an instance this large, and a new account still in verification
-may wait longer or be refused. Request it as soon as the account exists, before the other steps.
+### 4.4 Upgrade to the Paid plan
+Bare-metal instances are not allowed on the Free plan.
+1. **Billing and Cost Management** → look for **Upgrade plan** (or the plan banner at the top).
+2. Upgrade to the **Paid plan**. Remaining credits carry over; recheck **Credits** afterwards.
+
+### 4.5 vCPU quota increase
+Request this last: the account should be fully active (verification finished, no pending-account
+banner) and on the Paid plan first. New accounts usually cannot launch an instance this large, and a
+request from a Free-plan or still-verifying account looks inconsistent and is more likely to be
+refused or delayed.
 1. Console search → **Service Quotas** → **AWS services** → **Amazon Elastic Compute Cloud (Amazon EC2)**.
 2. Find **Running On-Demand Standard (A, C, D, H, I, M, R, T, Z) instances**. Its value is in vCPUs.
 3. Make sure the region (top right) is **US East (Ohio)**: quotas are per region. Then choose
    **Request increase at account level**.
-4. Request **128** (enough for `c7i.metal-24xl` at 96, or `c7g.metal` at 64, plus slack). If asked
-   for a reason: "Short-term CPU scheduler research benchmarks on a single bare-metal instance."
-5. Wait for the email. If it is refused or partially approved, use what you get (section 1): 64 ->
-   `c7g.metal`, 32 -> `c7g.8xlarge`. No code changes are needed. If it is refused outright, reply
-   to the support case explaining it is a short course project and ask for 64; meanwhile tell me.
+4. Request **96**: exactly what one `c7i.metal-24xl` needs. A smaller request is more likely to be
+   approved on a brand-new account. If asked for a use case, paste:
+
+   > I'm a university student running benchmarks for an operating systems course project: a custom
+   > Linux CPU scheduler (sched_ext). I need a single c7i.metal-24xl in us-east-2 for about 20 hours
+   > of total runtime over the next two weeks, on-demand, then it will be terminated. Bare metal is
+   > required because the measurements are microsecond-level scheduling latencies that a hypervisor
+   > would distort. Budget alerts are configured.
+
+5. Wait for the email. If it is refused or lowered, reply on the support case and ask for **64**. If
+   64 is granted, go with `c7g.metal` (section 1) without waiting further; 32 means `c7g.8xlarge`.
+   No code changes are needed for either. If nothing usable is granted by **Nov 30**, use whatever
+   was granted, and tell me.
 
 ## 5. Region, AMI and kernel
 
@@ -245,8 +261,8 @@ rsync -az -e "ssh -i ~/alas-eval.pem" ubuntu@<host>:~/scx-alas/results/ ~/scx-al
 Billed time starts at launch, so all of this happens first:
 
 - [ ] Quota increase approved (4.5); instance type chosen to match it (section 1)
-- [ ] Paid plan active, credits visible, and EC2 listed under applicable products (4.2, 4.3)
-- [ ] Budget alert created with credits excluded (4.4)
+- [ ] Paid plan active, credits visible, and EC2 listed under applicable products (4.2, 4.4)
+- [ ] Budget alert created with credits excluded (4.3)
 - [ ] Key pair downloaded and `chmod 400`; security group `alas-ssh` created (6.1)
 - [ ] Hourly rate confirmed on the AWS pricing page (section 2) and passed to `run.sh`
 - [ ] Step 7d passed on sched-vm, everything committed
