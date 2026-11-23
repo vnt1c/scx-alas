@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/work}
 LINUX_VER=${LINUX_VER:-7.0}
-LINUX_MAJOR=${LINUX_VER%%.*}
 LINUX_SRC=$WORK/linux-$LINUX_VER
 SCX_REF=${SCX_REF:-}
 SKIP_FLASH=${SKIP_FLASH:-0}
@@ -50,16 +49,7 @@ fi
 echo "schbench $(git -C "$WORK/schbench" describe --always --tags)"
 
 step "linux-$LINUX_VER source (kernel build workload and scx_simple)"
-if [[ ! -f $LINUX_SRC/Makefile ]]; then
-	cd "$WORK"
-	base=https://cdn.kernel.org/pub/linux/kernel/v$LINUX_MAJOR.x
-	curl -fsSLO "$base/linux-$LINUX_VER.tar.xz"
-	curl -fsSLO "$base/sha256sums.asc"
-	grep " linux-$LINUX_VER.tar.xz\$" sha256sums.asc | sha256sum -c -
-	tar -xf "linux-$LINUX_VER.tar.xz"
-	cd "$ROOT"
-fi
-echo "linux source at $LINUX_SRC"
+WORK=$WORK LINUX_VER=$LINUX_VER "$ROOT/eval/setup/get_linux.sh"
 
 step "building scx_alas and scx_simple"
 make -C "$ROOT" vmlinux
