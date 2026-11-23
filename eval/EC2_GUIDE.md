@@ -5,7 +5,7 @@ evaluation scripts already pass in short mode on sched-vm (step 7d). Quota names
 below are from memory and may have changed. Prices are us-east-2 on-demand Linux rates from
 third-party trackers; confirm them on the AWS page in section 2 before launching.
 
-**Order and timeline.** Sign up (4.1), do the onboarding tasks (4.2), create the budget alert (4.3),
+**Order and timeline.** Sign up (4.1), do the onboarding tasks (4.2), create the zero-spend budget (4.3),
 upgrade to the Paid plan (4.4), and only then, once the account is fully active, request the vCPU
 quota (4.5). A Free-plan account asking for bare metal looks inconsistent, and a brand-new account
 is more likely to be approved for exactly what it needs (96 vCPUs). The deadline is **Dec 11**
@@ -107,16 +107,18 @@ Do these in order. Nothing here costs money; billing starts only when an instanc
    budget, and trying services such as Lambda, RDS or Bedrock.
 2. Do each task with the smallest free option it offers, and **delete whatever it created** right
    after (instance, database, function), so nothing keeps billing.
-3. The **cost budget** task doubles as your budget alert (4.3): do that one properly.
+3. The **cost budget** task doubles as the budget alert in 4.3.
 4. Check the credits arrived: **Billing and Cost Management** → **Credits**. Note each credit's
    **expiration date** and **applicable products**, and confirm EC2 is included.
 
 ### 4.3 Budget alert
-1. **Billing and Cost Management** → **Budgets** → **Create budget** → **Cost budget**.
-2. Amount: **$150** monthly.
-3. Under the advanced or cost-aggregation options, make sure **credits are not counted** (uncheck
-   "Credits"). Otherwise credits offset every charge and the budget never alerts.
-4. Alerts: email at **50%, 80% and 100% of actual cost**.
+A $150 cost budget that excludes credits is not possible on a new account (the **Charge type**
+filter has no values yet), so use a zero-spend budget instead.
+1. **Billing and Cost Management** → **Budgets** → **Create budget** → **Use a template** →
+   **Zero spend budget**.
+2. Enter your email and create it. It emails you as soon as any spend is not covered by credits.
+3. Credits are consumed silently, so also watch **Billing and Cost Management** → **Credits**
+   (remaining balance) and **Bills** after each session.
 
 ### 4.4 Upgrade to the Paid plan
 Bare-metal instances are not allowed on the Free plan.
@@ -226,19 +228,23 @@ rsync -az --exclude build/ --exclude vmlinux.h --exclude results/ \
 On the instance, inside tmux so a dropped connection does not kill anything:
 ```
 tmux new -s eval
-~/scx-alas/eval/setup/ec2_setup.sh 2>&1 | tee ~/setup.log
+mkdir -p ~/scx-alas/results
+~/scx-alas/eval/setup/ec2_setup.sh 2>&1 | tee ~/scx-alas/results/setup.log
 ```
-Then the short-mode pass of the whole matrix (~15-30 min). Replace `4.284` with the confirmed rate:
+Logs go under `results/` so the copy-back rsync picks them up.
+Then the short-mode pass of the whole matrix (~15-30 min). Use `--id ec2short`: a plain `short`
+would overwrite sched-vm's own `results/short` when copied back. Replace `4.284` with the confirmed
+rate:
 ```
-sudo ~/scx-alas/eval/run.sh --short --rate 4.284 2>&1 | tee ~/short.log
-python3 ~/scx-alas/eval/summarize.py ~/scx-alas/results/short
+sudo ~/scx-alas/eval/run.sh --short --id ec2short --rate 4.284 2>&1 | tee ~/scx-alas/results/ec2short.log
+python3 ~/scx-alas/eval/summarize.py ~/scx-alas/results/ec2short
 ```
-Copy `results/short` back (rsync below) and **stop the instance** while I check it. The summary
+Copy the results back (rsync below) and **stop the instance** while I check it. The summary
 ends with proposed controller targets for `mixed` (two values inside the p99 range the fixed-B runs
 achieved); once you confirm them, the controller configs are updated before the full run. After that, the
 full run, with auto-shutdown so the instance stops by itself when it finishes or fails:
 ```
-sudo ~/scx-alas/eval/run.sh --rate 4.284 --shutdown 2>&1 | tee -a ~/full.log
+sudo ~/scx-alas/eval/run.sh --rate 4.284 --shutdown 2>&1 | tee -a ~/scx-alas/results/full.log
 ```
 `run.sh` prints the run list, estimated hours and cost, then waits 10 s before starting (Ctrl-C to
 abort). It checks every run's output as soon as the run finishes and stops on the first bad one,
@@ -251,9 +257,10 @@ take CPUs offline in whole cores and bring them back after each run.
 
 tmux: detach with `Ctrl-b` then `d`; reattach with `tmux attach -t eval`.
 
-Copy results back (run this after every session, not just at the end):
+Copy results back into `results/ec2/` on sched-vm (run this after every session, not just at the
+end):
 ```
-rsync -az -e "ssh -i ~/alas-eval.pem" ubuntu@<host>:~/scx-alas/results/ ~/scx-alas/results/
+rsync -az -e "ssh -i ~/alas-eval.pem" ubuntu@<host>:~/scx-alas/results/ ~/scx-alas/results/ec2/
 ```
 
 ## 8. Pre-launch checklist
@@ -262,7 +269,7 @@ Billed time starts at launch, so all of this happens first:
 
 - [ ] Quota increase approved (4.5); instance type chosen to match it (section 1)
 - [ ] Paid plan active, credits visible, and EC2 listed under applicable products (4.2, 4.4)
-- [ ] Budget alert created with credits excluded (4.3)
+- [ ] Zero-spend budget created (4.3)
 - [ ] Key pair downloaded and `chmod 400`; security group `alas-ssh` created (6.1)
 - [ ] Hourly rate confirmed on the AWS pricing page (section 2) and passed to `run.sh`
 - [ ] Step 7d passed on sched-vm, everything committed
