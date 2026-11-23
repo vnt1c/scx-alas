@@ -19,6 +19,8 @@ const volatile u64 half_life_ns = 1000 * NSEC_PER_MSEC;
 const volatile u64 tmax_ns = 250 * NSEC_PER_MSEC;
 const volatile u32 nr_cpus = 1;
 const volatile bool no_preempt;
+/* A running task can't be preempted until it has run this long. */
+const volatile u64 preempt_min_ns = 50 * NSEC_PER_USEC;
 /* cgroup v2 id whose wakeups also go to target_hist; 0 = none. */
 const volatile u64 target_cgid;
 const volatile bool debug;
@@ -54,6 +56,9 @@ struct task_ctx {
 	bool is_new;
 	bool woke;
 	bool urgent;
+	/* Set for a synchronous wakeup; the waker's CPU is not preempted. */
+	bool sync_wake;
+	s32 waker_cpu;
 };
 
 /* What each CPU is running, read by other CPUs to decide on preemption. */
@@ -284,22 +289,32 @@ static u64 check_cpu(struct task_struct *p, s32 cpu, u64 now, u64 g)
 		stat_inc(ALAS_STAT_KICK_IDLE);
 		return CPU_WOKEN;
 	}
+	if (preempt_min_ns &&
+	    time_before(now, cr->started_at + preempt_min_ns)) {
+		stat_inc(ALAS_STAT_PROTECTED);
+		return 0;
+	}
 	return cpu_run_key(cr, now, g);
 }
 
-/* Preempt the prev CPU or one random CPU if the waking task sorts lower. */
-static void try_preempt(struct task_struct *p, u64 key, u64 now, u64 g)
+/* Preempt prev or a random CPU if p sorts lower, but never skip_cpu. */
+static void try_preempt(struct task_struct *p, u64 key, u64 now, u64 g,
+			s32 skip_cpu)
 {
 	s32 prev_cpu = scx_bpf_task_cpu(p);
 	s32 rand_cpu = nr_cpus ? bpf_get_prandom_u32() % nr_cpus : prev_cpu;
 	s32 best = prev_cpu;
 	struct cpu_run *cr;
-	u64 k_prev, k_rand = 0;
+	u64 k_prev = 0, k_rand = 0;
 
-	k_prev = check_cpu(p, prev_cpu, now, g);
-	if (k_prev == CPU_WOKEN)
-		return;
-	if (rand_cpu != prev_cpu) {
+	if (skip_cpu >= 0 && (prev_cpu == skip_cpu || rand_cpu == skip_cpu))
+		stat_inc(ALAS_STAT_SKIP_WAKER);
+	if (prev_cpu != skip_cpu) {
+		k_prev = check_cpu(p, prev_cpu, now, g);
+		if (k_prev == CPU_WOKEN)
+			return;
+	}
+	if (rand_cpu != prev_cpu && rand_cpu != skip_cpu) {
 		k_rand = check_cpu(p, rand_cpu, now, g);
 		if (k_rand == CPU_WOKEN)
 			return;
@@ -320,13 +335,16 @@ static void try_preempt(struct task_struct *p, u64 key, u64 now, u64 g)
 s32 BPF_STRUCT_OPS(alas_select_cpu, struct task_struct *p, s32 prev_cpu,
 		   u64 wake_flags)
 {
-	struct task_ctx *tctx;
+	struct task_ctx *tctx = lookup_task_ctx(p);
 	bool is_idle = false;
 	s32 cpu;
 
+	if (tctx) {
+		tctx->sync_wake = wake_flags & SCX_WAKE_SYNC;
+		tctx->waker_cpu = bpf_get_smp_processor_id();
+	}
 	cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
 	if (is_idle) {
-		tctx = lookup_task_ctx(p);
 		if (tctx)
 			place_task(tctx, now_ns(), gen, true);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, slice_ns, 0);
@@ -341,8 +359,12 @@ void BPF_STRUCT_OPS(alas_enqueue, struct task_struct *p, u64 enq_flags)
 	u64 now = now_ns();
 	u64 g = gen;
 	u64 vtime = front[gen_dsq(g)];
+	s32 skip_cpu = -1;
 
 	if (tctx) {
+		if (tctx->sync_wake)
+			skip_cpu = tctx->waker_cpu;
+		tctx->sync_wake = false;
 		place_task(tctx, now, g, enq_flags & SCX_ENQ_WAKEUP);
 		vtime = tctx->score;
 	}
@@ -350,7 +372,7 @@ void BPF_STRUCT_OPS(alas_enqueue, struct task_struct *p, u64 enq_flags)
 	stat_inc(ALAS_STAT_ENQUEUE);
 
 	if (!no_preempt && (enq_flags & SCX_ENQ_WAKEUP))
-		try_preempt(p, vtime, now, g);
+		try_preempt(p, vtime, now, g, skip_cpu);
 }
 
 /* Move tasks that have waited at least T_max to the URGENT DSQ. */

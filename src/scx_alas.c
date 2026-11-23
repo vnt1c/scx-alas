@@ -43,6 +43,8 @@ struct opts {
 	u64 stats_interval_ms;
 	const char *csv_path;
 	bool no_preempt;
+	bool has_preempt_min;
+	u64 preempt_min_us;
 	bool debug;
 
 	const char *target_cgroup;
@@ -99,6 +101,9 @@ static void usage(FILE *f, const char *prog)
 		"B with --target-us (default 20000)\n"
 		"  -P, --no-preempt         never preempt a running task on "
 		"wakeup\n"
+		"  -m, --preempt-min US     only preempt a task that has run "
+		"at "
+		"least US (default 50)\n"
 		"  -i, --stats-interval MS  print latency stats every MS ms, 0 "
 		"= off (default 1000)\n"
 		"  -c, --csv FILE           also write the stats as CSV to "
@@ -204,6 +209,7 @@ static void parse_opts(int argc, char **argv, struct opts *o)
 		{"tmax", required_argument, NULL, 't'},
 		{"boost", required_argument, NULL, 'b'},
 		{"no-preempt", no_argument, NULL, 'P'},
+		{"preempt-min", required_argument, NULL, 'm'},
 		{"stats-interval", required_argument, NULL, 'i'},
 		{"csv", required_argument, NULL, 'c'},
 		{"debug", no_argument, NULL, 'd'},
@@ -223,7 +229,7 @@ static void parse_opts(int argc, char **argv, struct opts *o)
 	};
 	int c;
 
-	while ((c = getopt_long(argc, argv, "s:l:t:b:Pi:c:dh", longopts,
+	while ((c = getopt_long(argc, argv, "s:l:t:b:Pm:i:c:dh", longopts,
 				NULL)) != -1) {
 		switch (c) {
 		case 's':
@@ -248,6 +254,11 @@ static void parse_opts(int argc, char **argv, struct opts *o)
 			break;
 		case 'P':
 			o->no_preempt = true;
+			break;
+		case 'm':
+			o->preempt_min_us = parse_us("preempt-min", optarg, 0,
+						     10 * USEC_PER_SEC);
+			o->has_preempt_min = true;
 			break;
 		case 'i':
 			o->stats_interval_ms = parse_num(
@@ -338,6 +349,9 @@ static void apply_opts(struct scx_alas *skel, const struct opts *o)
 		skel->data->boost_ns = o->boost_us * NSEC_PER_USEC;
 	skel->rodata->nr_cpus = libbpf_num_possible_cpus();
 	skel->rodata->no_preempt = o->no_preempt;
+	if (o->has_preempt_min)
+		skel->rodata->preempt_min_ns =
+			o->preempt_min_us * NSEC_PER_USEC;
 	skel->rodata->target_cgid = o->target_cgid;
 	skel->rodata->debug = o->debug;
 }
@@ -345,12 +359,15 @@ static void apply_opts(struct scx_alas *skel, const struct opts *o)
 static void print_config(struct scx_alas *skel, const struct opts *o)
 {
 	printf("scx_alas: slice=%lluus half_life=%lluus tmax=%lluus "
-	       "boost=%lluus preempt=%d debug=%d\n",
+	       "boost=%lluus preempt=%d preempt_min=%lluus debug=%d\n",
 	       (unsigned long long)(skel->rodata->slice_ns / NSEC_PER_USEC),
 	       (unsigned long long)(skel->rodata->half_life_ns / NSEC_PER_USEC),
 	       (unsigned long long)(skel->rodata->tmax_ns / NSEC_PER_USEC),
 	       (unsigned long long)(skel->data->boost_ns / NSEC_PER_USEC),
-	       !skel->rodata->no_preempt, skel->rodata->debug);
+	       !skel->rodata->no_preempt,
+	       (unsigned long long)(skel->rodata->preempt_min_ns /
+				    NSEC_PER_USEC),
+	       skel->rodata->debug);
 	if (o->target_cgroup)
 		printf("scx_alas: target_cgroup=%s target_cgid=%llu\n",
 		       o->target_cgroup, (unsigned long long)o->target_cgid);
@@ -375,6 +392,17 @@ static u64 now_ns(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+/* Wall-clock time of t=0 in the stats and controller logs. */
+static void print_start_epoch(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_REALTIME, &ts);
+	printf("scx_alas: start_epoch=%lld.%09ld\n", (long long)ts.tv_sec,
+	       ts.tv_nsec);
+	fflush(stdout);
 }
 
 /* Sum a per-CPU u64 array map over all CPUs. */
@@ -483,7 +511,7 @@ static void print_totals(struct scx_alas *skel, const struct snapshot *s,
 	printf("scx_alas: gen_switches=%llu gen_postponed=%llu nr_urgent=%llu "
 	       "max_wait_us=%llu max_scan_us=%llu max_scan_tasks=%llu "
 	       "kick_preempt=%llu kick_idle=%llu kick_wasted=%llu wakeups=%llu "
-	       "clamped=%llu\n",
+	       "clamped=%llu skip_waker=%llu protected=%llu\n",
 	       (unsigned long long)skel->bss->nr_gen_switches,
 	       (unsigned long long)skel->bss->nr_gen_postponed,
 	       (unsigned long long)s->stats[ALAS_STAT_URGENT],
@@ -494,7 +522,9 @@ static void print_totals(struct scx_alas *skel, const struct snapshot *s,
 	       (unsigned long long)s->stats[ALAS_STAT_KICK_IDLE],
 	       (unsigned long long)s->stats[ALAS_STAT_KICK_WASTED],
 	       (unsigned long long)s->stats[ALAS_STAT_WAKEUP],
-	       (unsigned long long)s->stats[ALAS_STAT_CLAMPED]);
+	       (unsigned long long)s->stats[ALAS_STAT_CLAMPED],
+	       (unsigned long long)s->stats[ALAS_STAT_SKIP_WAKER],
+	       (unsigned long long)s->stats[ALAS_STAT_PROTECTED]);
 }
 
 static void ctl_setup(struct controller *c, const struct opts *o)
@@ -639,6 +669,7 @@ restart:
 
 	memset(&prev, 0, sizeof(prev));
 	start = now_ns();
+	print_start_epoch();
 	next_tick = start + tick_ns;
 	next_stats = start + opts.stats_interval_ms * NSEC_PER_MSEC;
 	while (!exit_req && !UEI_EXITED(skel, uei)) {
