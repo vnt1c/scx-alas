@@ -50,20 +50,20 @@ for its disk.
 |---|---|
 | Setup (`ec2_setup.sh`: packages, kernel source, Rust build of scx_flash, checks) | ~1.5 |
 | Short-mode pass of the whole matrix, plus checking it | ~0.5 |
-| Full matrix (sized in step 7b to fit; `run.sh` prints its own estimate) | ~12 |
-| CPU-count runs (8/32/96) | ~1 |
-| Rerun margin (+50%) | ~7.5 |
-| **Total** | **~22.5** |
+| Full matrix, 5 repeats, incl. the CPU-count runs (`run.sh --plan`: 9.25 h) | ~9.25 |
+| Rerun margin (+50%) | ~5.6 |
+| **Total** | **~17** |
 
-| Instance | Rate | 22.5 h |
+| Instance | Rate | 17 h |
 |---|---|---|
-| `c7i.metal-24xl` | $4.284/h | **$96.39** |
-| `c7g.metal` | $2.32/h | $52.20 |
-| `c7g.8xlarge` | $1.156/h | $26.01 |
+| `c7i.metal-24xl` | $4.284/h | **$72.83** |
+| `c7g.metal` | $2.32/h | $39.44 |
+| `c7g.8xlarge` | $1.156/h | $19.65 |
 
 Disk: 100 GiB gp3 at $0.08/GB-month is $8.00 per month, about $0.011/h, billed while the volume
 exists (running or stopped): ~$1.30 if it lives five days. Every option fits in ~$200; the
-recommended one leaves ~$100 for a second full attempt.
+recommended one leaves ~$125 for a second full attempt. The kernel-build estimate inside the 9.25 h
+is a guess until the first run times a real build; `run.sh` prints the updated figure each time.
 
 Before launching, confirm the rate on AWS itself:
 
@@ -212,8 +212,24 @@ On the instance, inside tmux so a dropped connection does not kill anything:
 tmux new -s eval
 ~/scx-alas/eval/setup/ec2_setup.sh 2>&1 | tee ~/setup.log
 ```
-Then the short-mode pass and, after I've checked its output, the full run. The exact `run.sh`
-commands are added here in step 7b.
+Then the short-mode pass of the whole matrix (~15-30 min). Replace `4.284` with the confirmed rate:
+```
+sudo ~/scx-alas/eval/run.sh --short --rate 4.284 2>&1 | tee ~/short.log
+python3 ~/scx-alas/eval/summarize.py ~/scx-alas/results/short
+```
+Copy `results/short` back (rsync below) and **stop the instance** while I check it. After that, the
+full run, with auto-shutdown so the instance stops by itself when it finishes or fails:
+```
+sudo ~/scx-alas/eval/run.sh --rate 4.284 --shutdown 2>&1 | tee -a ~/full.log
+```
+`run.sh` prints the run list, estimated hours and cost, then waits 10 s before starting (Ctrl-C to
+abort). It checks every run's output as soon as the run finishes and stops on the first bad one,
+naming the run and its log. It is resumable: rerunning the same command skips every run that
+already finished, so after a crash, a failure you've fixed, or a stop, just run it again.
+`run.sh --plan` prints the list and estimate without running anything.
+
+The CPU-count runs (8, 32 and all CPUs, for the global-DSQ question) are part of the matrix; they
+take CPUs offline in whole cores and bring them back after each run.
 
 tmux: detach with `Ctrl-b` then `d`; reattach with `tmux attach -t eval`.
 
