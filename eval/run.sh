@@ -16,6 +16,7 @@ Usage: sudo eval/run.sh [options]
   --skip-missing      skip configs whose scheduler binary is not built
   --bpftrace          also record the bpftrace wakeup-latency histogram (adds latency)
   --plan              print the runs and the estimate, then exit (no root needed)
+  --measured DIR      estimate from the run times recorded in an earlier results dir
   --yes               start without the 10 s countdown
   --shutdown          power off when finished or on failure (after syncing)
 USAGE
@@ -31,6 +32,7 @@ CONFIGS=
 SKIP_MISSING=0
 BT=0
 PLAN=0
+MEASURED=
 YES=0
 SHUTDOWN=0
 
@@ -46,6 +48,7 @@ while (($#)); do
 	--skip-missing) SKIP_MISSING=1 ;;
 	--bpftrace) BT=1 ;;
 	--plan) PLAN=1 ;;
+	--measured) MEASURED=$2; shift ;;
 	--yes) YES=1 ;;
 	--shutdown) SHUTDOWN=1 ;;
 	-h | --help) usage; exit 0 ;;
@@ -166,6 +169,14 @@ wl_call() {
 	)
 }
 
+measured_secs() {
+	[[ -n $MEASURED ]] || return 1
+	cat "$MEASURED"/"$1"/*/rep*/meta.txt 2>/dev/null | sed -n 's/^wall_secs=//p' | sort -n |
+		awk '{ v[NR] = $1 } END { if (!NR) exit 1; printf "%d\n", v[int((NR + 1) / 2)] + 0.5 }'
+}
+
+declare -A WL_EST=()
+declare -A WL_SRC=()
 pending=0
 secs=0
 for ((rep = 1; rep <= REPS; rep++)); do
@@ -173,7 +184,16 @@ for ((rep = 1; rep <= REPS; rep++)); do
 		read -r wl cfg n <<<"$r"
 		[[ -f $(run_dir "$wl" "$cfg" "$n" "$rep")/DONE ]] && continue
 		pending=$((pending + 1))
-		secs=$((secs + $(wl_call "$wl" wl_secs) + OVERHEAD + COOLDOWN))
+		if [[ -z ${WL_EST[$wl]:-} ]]; then
+			if m=$(measured_secs "$wl"); then
+				WL_EST[$wl]=$m
+				WL_SRC[$wl]=measured
+			else
+				WL_EST[$wl]=$(($(wl_call "$wl" wl_secs) + OVERHEAD))
+				WL_SRC[$wl]=guess
+			fi
+		fi
+		secs=$((secs + WL_EST[$wl] + COOLDOWN))
 	done
 done
 hours=$(awk -v s="$secs" 'BEGIN { printf "%.2f", s / 3600 }')
@@ -185,6 +205,9 @@ printf '%-12s %s\n' workload configs
 for wl in $(printf '%s\n' "${RUNS[@]}" | awk '{ print $1 }' | awk '!seen[$0]++'); do
 	printf '%-12s %s\n' "$wl" "$(printf '%s\n' "${RUNS[@]}" | awk -v w="$wl" '$1 == w { print ($3 == "-" ? $2 : $2 "@" $3 "cpu") }' | xargs)"
 done
+for wl in "${!WL_EST[@]}"; do
+	printf '  %-12s %4d s per run (%s)\n' "$wl" "${WL_EST[$wl]}" "${WL_SRC[$wl]}"
+done | sort
 echo "estimated time: ${hours} h (excludes one-time preparation)"
 [[ -n $RATE ]] && echo "estimated cost: \$$(awk -v h="$hours" -v r="$RATE" 'BEGIN { printf "%.2f", h * r }') at \$$RATE/h"
 ((PLAN)) && exit 0
@@ -229,7 +252,9 @@ mkdir -p "$STATE" "$CG"
 sysctl -q -w kernel.bpf_stats_enabled=1
 
 for wl in $(printf '%s\n' "${RUNS[@]}" | awk '{ print $1 }' | sort -u); do
+	tp=$(date +%s)
 	NCPU=$NCPU_ALL wl_call "$wl" wl_prepare || die "$wl: preparation failed"
+	echo "prepare $wl: $(($(date +%s) - tp)) s" | tee -a "$RES/prepare_times.txt"
 done
 
 validate() {
@@ -339,6 +364,7 @@ for ((rep = 1; rep <= REPS; rep++)); do
 		label="$wl $cfg$([[ $n != - ]] && echo "@${n}cpu") rep$rep"
 		printf '[%d/%d] %s ... ' "$done_runs" "$pending" "$label"
 		t=$(date +%s)
+		tw=$(date +%s.%N)
 		rm -rf "$dir"
 		mkdir -p "$dir"
 		CURRENT_LOG=$dir/run.log
@@ -348,6 +374,7 @@ for ((rep = 1; rep <= REPS; rep++)); do
 			die "stopping: $label failed (log: $CURRENT_LOG)"
 		fi
 		CURRENT_LOG=
+		echo "wall_secs=$(awk -v a="$tw" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')" >>"$dir/meta.txt"
 		touch "$dir/DONE"
 		elapsed=$(($(date +%s) - start_all))
 		echo "ok ($(($(date +%s) - t)) s, elapsed $((elapsed / 60)) min)"
