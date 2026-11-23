@@ -1,0 +1,31 @@
+config = {
+	max_map_keys = 65536
+}
+
+tracepoint:sched:sched_wakeup,
+tracepoint:sched:sched_wakeup_new
+{
+	@ts[args.pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch
+{
+	$t = @ts[args.next_pid];
+	if ($t > 0) {
+		$us = (nsecs - $t) / 1000;
+		if ($us >= 100000) {
+			$us = $us / 1000 * 1000;
+		} else if ($us >= 10000) {
+			$us = $us / 100 * 100;
+		} else if ($us >= 1000) {
+			$us = $us / 10 * 10;
+		}
+		@lat_us[$us] = count();
+		delete(@ts, args.next_pid);
+	}
+}
+
+END
+{
+	clear(@ts);
+}
