@@ -114,6 +114,38 @@ def settling(ctl, phases, start_epoch, target, hold=1.0):
     return out
 
 
+OWN = {
+    "probe": [("probe_p99_us", "probe p99")],
+    "probe2ms": [("probe_p99_us", "probe p99")],
+    "schbench": [("sch_p99_us", "schbench p99")],
+    "mixed": [("sch_p99_us", "schbench p99"), ("probe_p99_us", "probe p99")],
+    "pgbench": [("pg_lat_ms", "pgbench avg ms (no p99)")],
+}
+
+PHASES = ["idle", "hogs", "build", "idle2"]
+
+
+def cfg_target(cfg):
+    f = Path(__file__).parent / "configs" / (cfg.split("@")[0] + ".conf")
+    m = re.search(r"^TARGET_US=([0-9.]+)", f.read_text(), re.M) if f.exists() else None
+    return float(m.group(1)) if m else None
+
+
+def sched_phase_p99(path, phases, start_epoch):
+    out = {}
+    if not path.exists():
+        return out
+    with path.open() as f:
+        rows = [(float(r["time_s"]), int(r["target_samples"]), float(r["target_p99_us"]))
+                for r in csv.DictReader(f) if "target_samples" in r]
+    for i, (name, t0) in enumerate(phases[:-1]):
+        rel0, rel1 = t0 - start_epoch, phases[i + 1][1] - start_epoch
+        vals = [p for t, n, p in rows if rel0 < t <= rel1 and n > 0]
+        if vals:
+            out[name] = statistics.median(vals)
+    return out
+
+
 def collect(root):
     runs = []
     for mpath in sorted(root.glob("*/*/rep*/metrics.txt")):
@@ -126,11 +158,14 @@ def collect(root):
         run = {"workload": meta.get("workload", d.parent.parent.name),
                "config": d.parent.name, "rep": int(meta.get("rep", 0)),
                "ncpu": int(meta.get("ncpu", 0)), "metrics": m, "dir": d}
-        cfg_file = Path(__file__).parent / "configs" / (d.parent.name.split("@")[0] + ".conf")
-        target = re.search(r"^TARGET_US=([0-9.]+)", cfg_file.read_text(), re.M) if cfg_file.exists() else None
+        target = cfg_target(d.parent.name)
+        if run["workload"] == "phasechange" and "start_epoch" in m:
+            for phase, v in sched_phase_p99(d / "sched.csv", read_phases(d / "phases.txt"),
+                                            m["start_epoch"]).items():
+                m[f"sched_pc_{phase}_tp99_us"] = v
         if run["workload"] == "phasechange" and target and "start_epoch" in m:
             ctl = read_ctl(d / "ctl.csv")
-            res = settling(ctl, read_phases(d / "phases.txt"), m["start_epoch"], float(target.group(1)))
+            res = settling(ctl, read_phases(d / "phases.txt"), m["start_epoch"], target)
             for phase, r in res.items():
                 if r["settle_s"] is not None:
                     m[f"settle_{phase}_s"] = r["settle_s"]
@@ -238,19 +273,61 @@ def probe_compare(summary):
     return "\n".join(lines)
 
 
+def controller_compare(summary):
+    out = []
+    for wl in sorted({w for (w, c, k) in summary if cfg_target(c) is not None}):
+        cfgs = sorted({c for (w, c, k) in summary if w == wl and c.startswith("alas-") and "@" not in c},
+                      key=lambda c: (cfg_target(c) is not None, fixed_boost_ms(c) or 0, c))
+        if wl == "phasechange":
+            pairs = [(f"sched_pc_{p}_tp99_us", f"pc_{p}_p99_us", p) for p in PHASES]
+        else:
+            own = OWN.get(wl, [(None, "own p99")])
+            pairs = [("sched_tp99_us" if any((wl, c, "sched_tp99_us") in summary for c in cfgs)
+                      else "sched_p99_us", own[0][0], "")]
+        header = ["config", "target us", "final B us"]
+        for sk, ok, p in pairs:
+            pre = f"{p} " if p else ""
+            header += [pre + "sched p99", pre + ("own p99" if wl == "phasechange" else own[0][1]), pre + "own/sched"]
+        if wl != "phasechange":
+            header += [label for _, label in OWN.get(wl, [])[1:]]
+        table = [header]
+        for c in cfgs:
+            t = cfg_target(c)
+            row = [c, num(t) if t else "fixed", fmt(summary.get((wl, c, "ctl_final_boost_us")))]
+            for sk, ok, _ in pairs:
+                a, b = summary.get((wl, c, sk)), summary.get((wl, c, ok)) if ok else None
+                ratio = f"{b['median'] / a['median']:.2f}x" if a and b and a["median"] > 0 and ok != "pg_lat_ms" else "-"
+                row += [fmt(a), fmt(b), ratio]
+            if wl != "phasechange":
+                row += [fmt(summary.get((wl, c, k))) for k, _ in OWN.get(wl, [])[1:]]
+            table.append(row)
+        widths = [max(len(r[i]) for r in table) for i in range(len(header))]
+        out.append(f"\n== {wl}: scheduler-measured vs workload-measured latency (us, median [min-max])")
+        out += ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(r)) for r in table]
+    if not out:
+        return ""
+    out.append("sched p99: runnable-to-running wakeup latency of the target cgroup (system-wide if the workload")
+    out.append("has no target cgroup), recorded by the scheduler;")
+    out.append("this is what --target-us is compared against. own p99: the workload's end-to-end measurement.")
+    out.append("phasechange sched p99 is the median of 1 s windows within each phase.")
+    out.append("")
+    return "\n" + "\n".join(out)
+
+
 def target_proposal(summary):
     fixed = sorted((fixed_boost_ms(c), c) for (w, c, k) in summary
                    if w == "mixed" and k == "sch_p99_us" and fixed_boost_ms(c) is not None)
     if not fixed:
         return ""
     lines = ["\n== controller targets for mixed (from the fixed-B runs)",
-             "B ms     schbench p99 us   controller-measured p99 us (target cgroup)"]
+             "B ms     sched p99 us (target cgroup)   schbench p99 us   schbench/sched"]
     tp = {}
     for b, c in fixed:
         sch = summary[("mixed", c, "sch_p99_us")]["median"]
         t = summary.get(("mixed", c, "sched_tp99_us"))
         tp[b] = t["median"] if t else None
-        lines.append(f"{b:<8g} {num(sch):<17} {num(t['median']) if t else '-'}")
+        ratio = f"{sch / t['median']:.2f}x" if t and t["median"] > 0 else "-"
+        lines.append(f"{b:<8g} {num(t['median']) if t else '-':<30} {num(sch):<17} {ratio}")
     vals = [v for v in tp.values() if v is not None]
     if len(vals) < 2:
         lines.append("not enough fixed-B runs with a target cgroup to propose targets")
@@ -266,9 +343,10 @@ def target_proposal(summary):
         b = lo * (hi / lo) ** 0.25 if lo > 0 else hi * 0.25
         note = "75% and 25% points of the range (log scale), since the low and mid B values were too close"
     lines.append(f"achieved controller-measured p99 range: {num(lo)}-{num(hi)} us")
-    lines.append(f"proposed targets: {num(a)} us and {num(b)} us ({note})")
-    lines.append("targets are in the controller's units (scheduler-measured wakeup p99 of the target cgroup),")
-    lines.append("which is what --target-us is compared against; schbench's own p99 is shown for reference")
+    lines.append(f"proposed targets: {num(a)} us and {num(b)} us, in SCHEDULER units ({note})")
+    lines.append("units: runnable-to-running wakeup p99 of the target cgroup as recorded by the scheduler,")
+    lines.append("which is what --target-us is compared against. They are not schbench's end-to-end p99;")
+    lines.append("the schbench/sched column shows how far the two differ at each B")
     return "\n".join(lines)
 
 
@@ -400,7 +478,7 @@ def main():
     out.mkdir(exist_ok=True)
     summary = write_csvs(runs, out)
     text = write_headline(runs, summary, out)
-    extra = probe_compare(summary) + target_proposal(summary)
+    extra = probe_compare(summary) + controller_compare(summary) + target_proposal(summary)
     if extra:
         text += extra
         (out / "headline.txt").write_text(text + "\n")
