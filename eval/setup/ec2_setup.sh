@@ -5,7 +5,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK=${WORK:-$HOME/work}
 LINUX_VER=${LINUX_VER:-7.0}
 LINUX_SRC=$WORK/linux-$LINUX_VER
-SCX_REF=${SCX_REF:-}
+SCX_REF=${SCX_REF:-v1.1.4}
 SKIP_FLASH=${SKIP_FLASH:-0}
 
 step() {
@@ -67,7 +67,7 @@ elif [[ ! -x $ROOT/build/baselines/scx_flash ]]; then
 	source "$HOME/.cargo/env"
 	[[ -d $WORK/scx ]] || git clone -q https://github.com/sched-ext/scx "$WORK/scx"
 	git -C "$WORK/scx" fetch -q --tags
-	ref=${SCX_REF:-$(git -C "$WORK/scx" tag -l 'v*' --sort=-v:refname | head -1)}
+	ref=$SCX_REF
 	git -C "$WORK/scx" checkout -q "$ref"
 	echo "scx at $ref ($(git -C "$WORK/scx" rev-parse --short HEAD))"
 	(cd "$WORK/scx" && cargo build --release -p scx_flash)

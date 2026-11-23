@@ -15,12 +15,15 @@ for entry in "${SCHEDS[@]}"; do
 		echo "== $OPS_NAME: $BIN not built, skipping"
 		continue
 	fi
+	before=$FAILED
+	FAILED=0
 	start_scheduler
 	hackbench -g 8 -l 2000 >/dev/null || fail "$OPS_NAME: hackbench exited non-zero"
 	stress-ng --cpu 0 --timeout 10s --quiet || fail "$OPS_NAME: stress-ng exited non-zero"
 	check_attached "$OPS_NAME"
 	stop_scheduler
-	echo "== $OPS_NAME: ok"
+	((FAILED)) && echo "== $OPS_NAME: FAILED" || echo "== $OPS_NAME: ok"
+	((before)) && FAILED=1
 done
 
 finish "SCHEDULER CHECK"
