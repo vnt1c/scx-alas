@@ -1,6 +1,6 @@
 probe       eevdf simple flash alas-b0 alas-b0.1 alas-b1 alas-b5 alas-b20 alas-ctl100 alas-ctl500 alas-nopreempt
 probe2ms    eevdf simple flash alas-b0 alas-b0.1 alas-b1 alas-b5 alas-b20 alas-ctl100 alas-ctl500 alas-nopreempt
-mixed       eevdf simple flash alas-b0 alas-b0.1 alas-b1 alas-b5 alas-b20 alas-ctl100 alas-ctl500 alas-nopreempt
+mixed       eevdf simple flash alas-b0 alas-b0.1 alas-b1 alas-b5 alas-b20 alas-ctl953 alas-ctl511 alas-nopreempt
 phasechange eevdf simple flash alas-b0 alas-b1 alas-b20 alas-ctl100 alas-ctl500
 schbench    eevdf simple flash alas-b1 alas-b20 alas-ctl100 alas-nopreempt
 kbuild      eevdf simple flash alas-b1 alas-b20 alas-nopreempt
