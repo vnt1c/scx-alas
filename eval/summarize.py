@@ -31,7 +31,8 @@ HEADLINE = [
 ]
 
 PRIMARY = {
-    "probe": ("probe_p99_us", "probe p99 wakeup latency (us)", True),
+    "probe": ("probe_p99_us", "probe p99 wakeup latency, 1 ms / 50 us (us)", True),
+    "probe2ms": ("probe_p99_us", "probe p99 wakeup latency, 2 ms / 100 us (us)", True),
     "schbench": ("sch_p99_us", "schbench p99 wakeup latency (us)", True),
     "mixed": ("sch_p99_us", "schbench p99 wakeup latency (us)", True),
     "phasechange": ("pc_build_p99_us", "probe p99 during build phase (us)", True),
@@ -217,6 +218,60 @@ def write_headline(runs, summary, out):
     return text
 
 
+def fixed_boost_ms(cfg):
+    m = re.fullmatch(r"alas-b([0-9.]+)", cfg)
+    return float(m.group(1)) if m else None
+
+
+def probe_compare(summary):
+    cfgs = sorted({c for (w, c, k) in summary if w in ("probe", "probe2ms") and k == "probe_p99_us"})
+    if not cfgs:
+        return ""
+    keys = [("probe", "probe_p50_us"), ("probe", "probe_p99_us"), ("probe", "probe_p999_us"),
+            ("probe2ms", "probe_p50_us"), ("probe2ms", "probe_p99_us"), ("probe2ms", "probe_p999_us")]
+    header = ["config", "1ms/50us p50", "1ms/50us p99", "1ms/50us p99.9",
+              "2ms/100us p50", "2ms/100us p99", "2ms/100us p99.9"]
+    table = [header] + [[c] + [fmt(summary.get((w, c, k))) for w, k in keys] for c in cfgs]
+    widths = [max(len(row[i]) for row in table) for i in range(len(header))]
+    lines = ["\n== probe settings side by side (us, median [min-max])"]
+    lines += ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)) for row in table]
+    return "\n".join(lines)
+
+
+def target_proposal(summary):
+    fixed = sorted((fixed_boost_ms(c), c) for (w, c, k) in summary
+                   if w == "mixed" and k == "sch_p99_us" and fixed_boost_ms(c) is not None)
+    if not fixed:
+        return ""
+    lines = ["\n== controller targets for mixed (from the fixed-B runs)",
+             "B ms     schbench p99 us   controller-measured p99 us (target cgroup)"]
+    tp = {}
+    for b, c in fixed:
+        sch = summary[("mixed", c, "sch_p99_us")]["median"]
+        t = summary.get(("mixed", c, "sched_tp99_us"))
+        tp[b] = t["median"] if t else None
+        lines.append(f"{b:<8g} {num(sch):<17} {num(t['median']) if t else '-'}")
+    vals = [v for v in tp.values() if v is not None]
+    if len(vals) < 2:
+        lines.append("not enough fixed-B runs with a target cgroup to propose targets")
+        return "\n".join(lines)
+    lo, hi = min(vals), max(vals)
+    positive = sorted(b for b in tp if b > 0 and tp[b] is not None)
+    low_b = positive[0] if positive else None
+    mid_b = positive[(len(positive) - 1) // 2] if positive else None
+    a, b = (tp.get(low_b), tp.get(mid_b)) if low_b is not None else (None, None)
+    note = f"p99 at B={low_b:g} ms and B={mid_b:g} ms" if a is not None else ""
+    if a is None or b is None or low_b == mid_b or abs(a - b) < 0.1 * max(a, b):
+        a = lo * (hi / lo) ** 0.75 if lo > 0 else hi * 0.75
+        b = lo * (hi / lo) ** 0.25 if lo > 0 else hi * 0.25
+        note = "75% and 25% points of the range (log scale), since the low and mid B values were too close"
+    lines.append(f"achieved controller-measured p99 range: {num(lo)}-{num(hi)} us")
+    lines.append(f"proposed targets: {num(a)} us and {num(b)} us ({note})")
+    lines.append("targets are in the controller's units (scheduler-measured wakeup p99 of the target cgroup),")
+    lines.append("which is what --target-us is compared against; schbench's own p99 is shown for reference")
+    return "\n".join(lines)
+
+
 def write_settling(runs, out):
     rows = [r for r in runs if "ctl" in r]
     with (out / "settling.csv").open("w", newline="") as f:
@@ -345,6 +400,10 @@ def main():
     out.mkdir(exist_ok=True)
     summary = write_csvs(runs, out)
     text = write_headline(runs, summary, out)
+    extra = probe_compare(summary) + target_proposal(summary)
+    if extra:
+        text += extra
+        (out / "headline.txt").write_text(text + "\n")
     write_settling(runs, out)
     made = plots(runs, summary, out)
     print(f"{len(runs)} runs, {len({(r['workload'], r['config']) for r in runs})} workload/config pairs")

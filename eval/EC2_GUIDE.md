@@ -50,19 +50,19 @@ for its disk.
 |---|---|
 | Setup (`ec2_setup.sh`: packages, kernel source, Rust build of scx_flash, checks) | ~1.5 |
 | Short-mode pass of the whole matrix, plus checking it | ~0.5 |
-| Full matrix, 5 repeats, incl. the CPU-count runs (`run.sh --plan`: 9.25 h) | ~9.25 |
-| Rerun margin (+50%) | ~5.6 |
-| **Total** | **~17** |
+| Full matrix, 5 repeats, incl. the CPU-count runs (`run.sh --plan`: 10.2 h) | ~10.2 |
+| Rerun margin (+50%) | ~6.1 |
+| **Total** | **~18.3** |
 
-| Instance | Rate | 17 h |
+| Instance | Rate | 18.3 h |
 |---|---|---|
-| `c7i.metal-24xl` | $4.284/h | **$72.83** |
-| `c7g.metal` | $2.32/h | $39.44 |
-| `c7g.8xlarge` | $1.156/h | $19.65 |
+| `c7i.metal-24xl` | $4.284/h | **$78.40** |
+| `c7g.metal` | $2.32/h | $42.46 |
+| `c7g.8xlarge` | $1.156/h | $21.15 |
 
 Disk: 100 GiB gp3 at $0.08/GB-month is $8.00 per month, about $0.011/h, billed while the volume
 exists (running or stopped): ~$1.30 if it lives five days. Every option fits in ~$200; the
-recommended one leaves ~$125 for a second full attempt. The kernel-build estimate inside the 9.25 h
+recommended one leaves ~$120 for a second full attempt. The kernel-build estimate inside the 9.25 h
 is a guess until the first run times a real build; `run.sh` prints the updated figure each time.
 
 Before launching, confirm the rate on AWS itself:
@@ -217,7 +217,9 @@ Then the short-mode pass of the whole matrix (~15-30 min). Replace `4.284` with 
 sudo ~/scx-alas/eval/run.sh --short --rate 4.284 2>&1 | tee ~/short.log
 python3 ~/scx-alas/eval/summarize.py ~/scx-alas/results/short
 ```
-Copy `results/short` back (rsync below) and **stop the instance** while I check it. After that, the
+Copy `results/short` back (rsync below) and **stop the instance** while I check it. The summary
+ends with proposed controller targets for `mixed` (two values inside the p99 range the fixed-B runs
+achieved); once you confirm them, the controller configs are updated before the full run. After that, the
 full run, with auto-shutdown so the instance stops by itself when it finishes or fails:
 ```
 sudo ~/scx-alas/eval/run.sh --rate 4.284 --shutdown 2>&1 | tee -a ~/full.log
