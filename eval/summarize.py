@@ -26,7 +26,8 @@ HEADLINE = [
     ("hackbench_secs", "hackbench s"),
     ("share_ratio", "nice share ratio"),
     ("bpf_ns_dispatch", "bpf ns/dispatch"),
-    ("ctl_final_boost_us", "final B us"),
+    ("ctl_median_boost_us", "median B us"),
+    ("ctl_above_pct", "% ticks > target"),
     ("sched_nr_urgent", "T_max rescues"),
 ]
 
@@ -146,6 +147,26 @@ def sched_phase_p99(path, phases, start_epoch):
     return out
 
 
+WIN_MIN_SAMPLES = 200
+
+
+def window_p99s(path):
+    if not path.exists():
+        return []
+    with path.open() as f:
+        return [float(r["target_p99_us"]) for r in csv.DictReader(f)
+                if r.get("target_samples") and int(r["target_samples"]) >= WIN_MIN_SAMPLES]
+
+
+def ctl_activity(ctl, target):
+    acting = [r for r in ctl if r["action"] not in ("wait", "sparse")]
+    if not acting:
+        return {}
+    return {"ctl_median_boost_us": statistics.median(r["boost"] for r in acting),
+            "ctl_above_pct": 100.0 * sum(r["smoothed"] > target for r in acting) / len(acting),
+            "ctl_acting_ticks": len(acting)}
+
+
 def collect(root):
     runs = []
     for mpath in sorted(root.glob("*/*/rep*/metrics.txt")):
@@ -159,6 +180,11 @@ def collect(root):
                "config": d.parent.name, "rep": int(meta.get("rep", 0)),
                "ncpu": int(meta.get("ncpu", 0)), "metrics": m, "dir": d}
         target = cfg_target(d.parent.name)
+        if target and (d / "ctl.csv").exists():
+            m.update(ctl_activity(read_ctl(d / "ctl.csv"), target))
+        run["win_tp99"] = window_p99s(d / "sched.csv")
+        if run["win_tp99"]:
+            m["sched_win_tp99_us"] = statistics.median(run["win_tp99"])
         if run["workload"] == "phasechange" and "start_epoch" in m:
             for phase, v in sched_phase_p99(d / "sched.csv", read_phases(d / "phases.txt"),
                                             m["start_epoch"]).items():
@@ -284,7 +310,7 @@ def controller_compare(summary):
             own = OWN.get(wl, [(None, "own p99")])
             pairs = [("sched_tp99_us" if any((wl, c, "sched_tp99_us") in summary for c in cfgs)
                       else "sched_p99_us", own[0][0], "")]
-        header = ["config", "target us", "final B us"]
+        header = ["config", "target us", "median B us", "% ticks > target"]
         for sk, ok, p in pairs:
             pre = f"{p} " if p else ""
             header += [pre + "sched p99", pre + ("own p99" if wl == "phasechange" else own[0][1]), pre + "own/sched"]
@@ -293,7 +319,8 @@ def controller_compare(summary):
         table = [header]
         for c in cfgs:
             t = cfg_target(c)
-            row = [c, num(t) if t else "fixed", fmt(summary.get((wl, c, "ctl_final_boost_us")))]
+            row = [c, num(t) if t else "fixed", fmt(summary.get((wl, c, "ctl_median_boost_us"))),
+                   fmt(summary.get((wl, c, "ctl_above_pct")))]
             for sk, ok, _ in pairs:
                 a, b = summary.get((wl, c, sk)), summary.get((wl, c, ok)) if ok else None
                 ratio = f"{b['median'] / a['median']:.2f}x" if a and b and a["median"] > 0 and ok != "pg_lat_ms" else "-"
@@ -314,39 +341,55 @@ def controller_compare(summary):
     return "\n" + "\n".join(out)
 
 
-def target_proposal(summary):
-    fixed = sorted((fixed_boost_ms(c), c) for (w, c, k) in summary
-                   if w == "mixed" and k == "sch_p99_us" and fixed_boost_ms(c) is not None)
-    if not fixed:
+def pct(vals, q):
+    vals = sorted(vals)
+    return vals[min(len(vals) - 1, int(q * len(vals)))]
+
+
+def target_proposal(runs, summary):
+    pooled = {}
+    for r in runs:
+        b = fixed_boost_ms(r["config"])
+        if r["workload"] == "mixed" and b is not None and r["win_tp99"]:
+            pooled.setdefault(b, []).extend(r["win_tp99"])
+    if not pooled:
         return ""
-    lines = ["\n== controller targets for mixed (from the fixed-B runs)",
-             "B ms     sched p99 us (target cgroup)   schbench p99 us   schbench/sched"]
-    tp = {}
-    for b, c in fixed:
-        sch = summary[("mixed", c, "sch_p99_us")]["median"]
-        t = summary.get(("mixed", c, "sched_tp99_us"))
-        tp[b] = t["median"] if t else None
-        ratio = f"{sch / t['median']:.2f}x" if t and t["median"] > 0 else "-"
-        lines.append(f"{b:<8g} {num(t['median']) if t else '-':<30} {num(sch):<17} {ratio}")
-    vals = [v for v in tp.values() if v is not None]
-    if len(vals) < 2:
-        lines.append("not enough fixed-B runs with a target cgroup to propose targets")
+    lines = ["\n== controller targets for mixed (from the fixed-B runs, per-window p99)",
+             f"per-window p99: scheduler-measured p99 of the target cgroup in each 1 s window with >= {WIN_MIN_SAMPLES} samples,",
+             "pooled over repeats; the controller acts on windowed p99, not on the whole-run p99",
+             "B ms     windows  median us  p90 us   whole-run p99 us  schbench p99 us"]
+    med = {}
+    for b in sorted(pooled):
+        w = pooled[b]
+        med[b] = statistics.median(w)
+        c = next(c for c in {r["config"] for r in runs} if fixed_boost_ms(c) == b)
+        whole = summary.get(("mixed", c, "sched_tp99_us"))
+        sch = summary.get(("mixed", c, "sch_p99_us"))
+        lines.append(f"{b:<8g} {len(w):<8} {num(med[b]):<10} {num(pct(w, 0.9)):<8} "
+                     f"{num(whole['median']) if whole else '-':<17} {num(sch['median']) if sch else '-'}")
+    if len(med) < 2:
+        lines.append("not enough fixed-B runs to propose targets")
         return "\n".join(lines)
-    lo, hi = min(vals), max(vals)
-    positive = sorted(b for b in tp if b > 0 and tp[b] is not None)
-    low_b = positive[0] if positive else None
-    mid_b = positive[(len(positive) - 1) // 2] if positive else None
-    a, b = (tp.get(low_b), tp.get(mid_b)) if low_b is not None else (None, None)
-    note = f"p99 at B={low_b:g} ms and B={mid_b:g} ms" if a is not None else ""
-    if a is None or b is None or low_b == mid_b or abs(a - b) < 0.1 * max(a, b):
-        a = lo * (hi / lo) ** 0.75 if lo > 0 else hi * 0.75
-        b = lo * (hi / lo) ** 0.25 if lo > 0 else hi * 0.25
-        note = "75% and 25% points of the range (log scale), since the low and mid B values were too close"
-    lines.append(f"achieved controller-measured p99 range: {num(lo)}-{num(hi)} us")
+    best = min(med, key=med.get)
+    floor = pct(pooled[best], 0.9)
+    hi = max(med.values())
+    lo = max(floor, min(med.values()))
+    positive = sorted(b for b in med if b > 0)
+    low_b, mid_b = positive[0], positive[(len(positive) - 1) // 2]
+    a, b = med[low_b], med[mid_b]
+    note = f"per-window median at B={low_b:g} ms and B={mid_b:g} ms"
+    if low_b == mid_b or abs(a - b) < 0.1 * max(a, b) or min(a, b) < floor:
+        a = lo * (hi / lo) ** 0.75
+        b = lo * (hi / lo) ** 0.25
+        note = "75% and 25% points (log scale) between the feasibility floor and the highest median"
+    lines.append(f"feasibility floor: {num(floor)} us (p90 of per-window p99 at the best B, {best:g} ms);")
+    lines.append("a target below it is exceeded in > 10% of windows even at the best B, so the controller keeps adding B")
     lines.append(f"proposed targets: {num(a)} us and {num(b)} us, in SCHEDULER units ({note})")
+    for t in sorted({a, b}, reverse=True):
+        over = 100.0 * sum(v > t for v in pooled[best]) / len(pooled[best])
+        lines.append(f"  {num(t)} us: exceeded in {over:.0f}% of windows at B={best:g} ms")
     lines.append("units: runnable-to-running wakeup p99 of the target cgroup as recorded by the scheduler,")
-    lines.append("which is what --target-us is compared against. They are not schbench's end-to-end p99;")
-    lines.append("the schbench/sched column shows how far the two differ at each B")
+    lines.append("which is what --target-us is compared against; not schbench's end-to-end p99")
     return "\n".join(lines)
 
 
@@ -478,7 +521,7 @@ def main():
     out.mkdir(exist_ok=True)
     summary = write_csvs(runs, out)
     text = write_headline(runs, summary, out)
-    extra = probe_compare(summary) + controller_compare(summary) + target_proposal(summary)
+    extra = probe_compare(summary) + controller_compare(summary) + target_proposal(runs, summary)
     if extra:
         text += extra
         (out / "headline.txt").write_text(text + "\n")
