@@ -1,0 +1,2 @@
+hackbench   eevdf alas-nopreempt simple cpus=8,32,all
+hackbench   alas-b0 alas-b1 alas-ctl100
