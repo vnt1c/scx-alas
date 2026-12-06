@@ -1,4 +1,4 @@
-# scx-alas: Adaptive-Boost LAS
+# scx-alas: Adaptive-Boost LAS Linux Scheduler
 
 A Linux CPU scheduler written from scratch as a [sched_ext](https://docs.kernel.org/scheduler/sched-ext.html)
 BPF program, with a userspace controller that tunes its wakeup priority online to meet a p99
