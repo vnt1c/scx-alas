@@ -13,3 +13,4 @@ results/ec2/full/summary/*.png
 !results/ec2/full/figures/
 results/ec2/full/figures/*.png
 !results/ec2/full/figures/fig_arch.png
+!results/ec2/full/figures/fig_arch_dark.png
