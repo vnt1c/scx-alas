@@ -1,0 +1,106 @@
+% Both figure* blocks are defined at the top so they float near the text that uses them.
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_boost_effect.pdf}
+  \caption{Effect of a fixed head start $B$. (a) Scheduler p99 wakeup latency (target
+  cgroup for probe and mixed, all tasks for hackbench). (b) Throughput relative to $B = 0$:
+  1/run time for hackbench and the mixed build, hog throughput for probe.}
+  \label{fig:boost}
+\end{figure*}
+
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_controller_trace.pdf}
+  \caption{Controller traces: smoothed scheduler p99 (top) and $B$ (bottom) per 100\,ms
+  interval. (a) Phasechange, target 100\,\textmu s. (b) hackbench at 96 CPUs, target
+  1\,ms; the gray band is the latency knee, $B = 0.5$--1\,ms.}
+  \label{fig:trace}
+\end{figure*}
+
+\section{Evaluation}
+\label{sec:eval}
+
+\subsection{Setup}
+We use an AWS c7i.metal-24xl (Xeon Platinum 8488C, 48 cores, 96 threads, one shared L3)
+running Linux 7.0. We compare EEVDF; scx\_simple (weighted vtime, one global DSQ, no
+preemption); scx\_flash from scx v1.1.4~\cite{scx}; scx\_alas at fixed $B$ from 0 to
+20\,ms (the default) and without preemption; and scx\_alas with the controller at target
+$T$. Workloads: \emph{probe}, four threads that wake every 1\,ms and run 50\,\textmu s
+against 96 CPU hogs; schbench~\cite{schbench}; a Linux kernel build with
+\texttt{make -j96}; \emph{mixed}, the build plus schbench and probe; pgbench~\cite{pgbench}
+(select-only, 64 clients); hackbench~\cite{hackbench} (48 groups); and \emph{phasechange},
+probe through four 30\,s phases: idle, CPU hogs, kernel build, idle. Interactive tasks run
+in the target cgroup. We report medians of 5 runs. \emph{Scheduler p99} is the
+runnable-to-running p99 the controller sees; the workloads' own p99 is 1.6--2$\times$
+higher on probe and schbench.
+
+\subsection{What $B$ Does}
+Figure~\ref{fig:boost} shows two shapes. On probe, $B$ is a step: p99 is about
+320\,\textmu s for $B \le 0.1$\,ms and 16\,\textmu s for $B \ge 1$\,ms, because once a
+waking probe sorts ahead of the hogs it preempts one. Neither probe's hogs nor the build in
+mixed lose throughput, so a large $B$ is free. hackbench at 96 CPUs is the exception: its
+p99 falls from 9.8\,ms at $B = 0$ to 445\,\textmu s at $B = 1$\,ms, but its run time grows
+from 12.4 to 73.9\,s at $B = 20$\,ms. A larger $B$ causes more preemptions (1.4\,M to
+9.7\,M) and \texttt{dispatch} calls (5.9\,M to 39.8\,M), each costing about 90\,\textmu s
+because all 96 CPUs contend for one shared queue.
+
+\subsection{The Controller}
+\paragraph{Phase changes.} With a 100\,\textmu s target (Figure~\ref{fig:trace}a), the
+controller meets the target within 0.13--0.30\,s of each phase change. In the hogs phase it
+holds $B$ near the knee (median 0.5\,ms) with the same probe p99 as fixed $B = 20$\,ms
+(28.3 vs.\ 27.4\,\textmu s). In the build phase no $B$ reaches the target, so $B$ climbs,
+at no cost. It matches the best fixed $B$ but cannot beat it, since a large $B$ is free here.
+
+\paragraph{Mixed.} With a 953\,\textmu s target the controller keeps 97\% of intervals under
+target at a median $B$ of 1.15\,ms, with unchanged build time. A 511\,\textmu s target
+failed (42\% of intervals above, $B$ rising to 305\,ms): we chose it from the whole-run
+p99, but the controller acts on 100\,ms intervals, whose median p99 was about 500\,\textmu s.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig_hackbench_tradeoff.pdf}
+  \caption{hackbench at 96 CPUs: scheduler p99 against run time for fixed $B$ and the
+  controller at targets of 1 and 2.5\,ms.}
+  \label{fig:hackbench}
+\end{figure}
+
+\paragraph{hackbench.} Here $B$ has a cost (Figure~\ref{fig:hackbench}). With targets of 1
+and 2.5\,ms the controller runs in 56.2 and 49.9\,s at a p99 of 458 and 476\,\textmu s,
+24--33\% faster than the default $B$ at the same latency. But p99 ends 2--5$\times$ below
+target, and a fixed $B$ that just meets each target runs in 28--40\,s. Figure~\ref{fig:trace}b
+shows why: the 5\,ms step is ten times the knee, so each increase overshoots to
+10--20\,ms and takes about 3\,s to decay back.
+
+\subsection{Comparison with Other Schedulers}
+\begin{table}[!t]
+  \centering
+  \small
+  \caption{Workload-reported p99 wakeup latency (\textmu s). alas: $B = 20$\,ms; no-pre:
+  same without wakeup preemption.}
+  \label{tab:latency}
+  \begin{tabular}{lrrrrr}
+    \toprule
+    Workload & EEVDF & simple & flash & no-pre & alas \\
+    \midrule
+    probe              & 5.4  & 866  & 950  & 945  & 26  \\
+    schbench           & 257  & 15   & 20   & 18   & 19  \\
+    mixed: schbench    & 3004 & 769  & 557  & 709  & 713 \\
+    mixed: probe       & 536  & 876  & 904  & 928  & 164 \\
+    phasechange build  & 247  & 899  & 1028 & --   & 180 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Wakeup preemption separates scx\_alas from the other sched\_ext schedulers
+(Table~\ref{tab:latency}): on probe it lowers p99 36$\times$. EEVDF wins on probe against
+CPU hogs; scx\_alas wins against a kernel build and cuts schbench's p99 in mixed
+4.2$\times$. Nice 0 and nice 5 tasks share a CPU 2.98:1 (expected 3.06), and the longest
+wait, 380\,ms, is within the starvation bound.
+
+Kernel builds take 0.8\% longer than with EEVDF (2.2\% in mixed). pgbench loses 9\%
+regardless of $B$, as does scx\_simple: nearly every wakeup finds an idle CPU, and we
+suspect, without having measured it, that it is a different CPU from the one EEVDF would
+choose. hackbench is 61$\times$ slower than EEVDF at $B = 20$\,ms and 5.8$\times$ without
+preemption. The cause is the single shared queue: per \texttt{dispatch} call it costs 1.8,
+12.6, and 64\,\textmu s at 8, 32, and 96 CPUs without preemption (scx\_simple is the same),
+so scx\_alas matches EEVDF at 8 CPUs but is 6$\times$ slower at 96.

@@ -1,0 +1,41 @@
+% Defined here so it floats to the top of the page where Design starts.
+\begin{figure*}[!t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/architecture.pdf}
+  \caption{Architecture of scx\_alas. A waking task either runs directly on an idle CPU or
+  is placed in the current generation's queue at $\max(s, \mathit{front} - B)$, possibly
+  preempting a running task. Each CPU pulls the lowest-score task. The scheduler records
+  wakeup latency in a histogram; the userspace controller reads its p99 every 100\,ms and
+  sets $B$.}
+  \label{fig:architecture}
+\end{figure*}
+
+\section{Background}
+\label{sec:background}
+
+\paragraph{sched\_ext.} sched\_ext~\cite{sched_ext} lets a CPU scheduler be written as a
+BPF program and loaded at runtime. The kernel calls the program's callbacks at scheduling
+events: a task wakes (\texttt{select\_cpu}), is queued (\texttt{enqueue}), starts running
+(\texttt{running}), or stops (\texttt{stopping}). Runnable tasks wait in \emph{dispatch
+queues} (DSQs): one local DSQ per CPU, plus shared DSQs the scheduler creates, either FIFO
+or ordered by a 64-bit key (\emph{vtime}) fixed at insertion. A CPU whose local DSQ is
+empty calls \texttt{dispatch} to pull a task. A watchdog ejects the scheduler if any task
+waits too long, so starvation must be bounded.
+
+\paragraph{Wakeup placement.} CFS and EEVDF order tasks by virtual runtime. A task that
+slept has little virtual runtime and could monopolize a CPU after waking, so both limit how
+far ahead it is placed: CFS by a fixed sleeper credit below the minimum virtual
+runtime~\cite{cfs}, EEVDF by clamping the lag a task carries across a sleep~\cite{eevdf}.
+Both are constants. The head start $B$ plays the same role in scx\_alas but changes at
+runtime.
+
+\paragraph{Least attained service.} LAS runs the job that has received the least service
+so far~\cite{las}, which favors short jobs without knowing job sizes~\cite{fbsurvey}. For
+CPU scheduling, tasks that run in short bursts run before CPU-bound ones. Pure LAS never
+forgets old usage; decaying it with a half-life makes the score measure \emph{recent} CPU use.
+
+\paragraph{AIMD.} Additive-increase, multiplicative-decrease~\cite{aimd}, used in TCP
+congestion control, raises a control variable by a constant step when a signal says it is
+too low and multiplies it by a factor below one otherwise. It converges to an operating
+point and oscillates around it in a sawtooth. It is a simple form of feedback control of
+computing systems~\cite{feedback}.

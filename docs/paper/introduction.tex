@@ -1,0 +1,43 @@
+\section{Introduction}
+
+When a task wakes up, for example because a timer fired, a request arrived, or a lock was
+released, the scheduler must decide how much priority it gets over currently running tasks.
+Too little priority makes interactive tasks wait behind CPU-bound jobs, while too much wastes 
+time on preemptions and context switches instead of useful work. General-purpose schedulers 
+typically settle this with constants. CFS placed a waking task at most a fixed sleeper credit 
+ahead of the minimum virtual runtime~\cite{cfs}, and EEVDF bounds the lag a task may carry 
+across a sleep~\cite{eevdf}. These values are chosen for an average workload and are rarely 
+retuned, even though the right setting depends on what the machine is currently running. 
+Users, however, care about outcomes rather than parameters: what they want is a latency target, 
+such as a 99th-percentile (p99) wakeup latency, and existing schedulers provide no way to 
+specify one.
+
+This paper asks whether a scheduler can tune its own wakeup priority at runtime to meet a 
+specified latency target, instead of relying on a fixed value. We present \emph{scx\_alas}, 
+a CPU scheduler written from scratch as a sched\_ext BPF program~\cite{sched_ext}. It orders
+tasks by decayed attained service, meaning the task that has used the least CPU recently runs 
+next, a policy known to favor short and interactive work~\cite{las, fbsurvey}. A single 
+parameter, the head start $B$, bounds how far ahead of the queue a waking task may be placed. 
+A larger $B$ lowers wakeup latency at the cost of more preemptions; a smaller $B$ reduces 
+preemptions at the cost of higher wakeup latency. The scheduler records wakeup latency in an 
+in-kernel histogram, optionally restricted to one cgroup, and a userspace controller adjusts 
+$B$ every 100\,ms with an additive-increase, multiplicative-decrease (AIMD) 
+rule~\cite{aimd, feedback} to keep the measured p99 under a target specified by the user.
+
+Our contributions are:
+\begin{itemize}
+  \item a decayed-LAS scheduler for sched\_ext with a tunable wakeup head start
+  \item an online controller that sets the head start from measured p99 wakeup latency;
+  \item an evaluation of the scheduler on a 96-CPU machine against EEVDF, scx\_simple, 
+  scx\_flash, and the same scheduler at fixed values of $B$
+\end{itemize}
+
+The answer is a qualified yes. On every workload with a feasible target the controller
+settles within 0.4\,s and keeps 90--97\% of control intervals under target, finding a
+good value of $B$ without being told where it lies. Only one workload, hackbench at 96
+CPUs, makes a large $B$ costly; there the controller reaches the latency of the default
+fixed setting in 24--33\% less run time, but it does not match a fixed $B$ tuned for that
+workload, because its increase step is too coarse. Section~\ref{sec:background} gives
+background, Section~\ref{sec:design} describes the design, Section~\ref{sec:eval}
+presents the evaluation, and Section~\ref{sec:discussion} discusses limitations and
+future work.

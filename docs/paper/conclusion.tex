@@ -1,0 +1,9 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+scx\_alas is a decayed least-attained-service scheduler for sched\_ext whose wakeup head
+start $B$ is set online by an AIMD controller from in-kernel latency measurements. The
+controller settles within 0.4\,s and finds a good $B$ without tuning. Where $B$ is free, a
+large fixed $B$ is just as good; where it costs throughput, the controller beats the default
+but not a tuned $B$, because its step is too coarse. A finer step and sharded queues are
+the next steps.
