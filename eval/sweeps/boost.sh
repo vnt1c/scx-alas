@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -u
-source "$(dirname "$0")/lib.sh"
+source "$(dirname "$0")/../../tests/lib.sh"
 
 RUN_SECS=${RUN_SECS:-20}
 NR_HOGS=${NR_HOGS:-$(nproc)}

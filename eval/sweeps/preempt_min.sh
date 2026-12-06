@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -u
 
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 RUN=$ROOT/eval/run.sh
 VALUES=${VALUES:-"0 50 100 250 500 1000"}
 REPS=${REPS:-3}
