@@ -1,0 +1,31 @@
+date: 2026-11-23T23:38:00+00:00
+hostname: ip-172-31-39-190
+ec2_instance_type: c7i.metal-24xl
+ec2_az: us-east-2c
+kernel: 7.0.0-1018-aws
+os: Ubuntu 26.04.1 LTS
+arch: x86_64
+cpu_model: Intel(R) Xeon(R) Platinum 8488C
+nproc: 96
+sockets: 1
+threads_per_core: 2
+numa_nodes: 1
+l3_cache: 105 MiB (1 instance)
+mem_gib: 188
+smt_active: 1
+governor: 96 performance
+intel_no_turbo: 0
+cpufreq_boost: -
+cmdline: BOOT_IMAGE=/vmlinuz-7.0.0-1018-aws root=PARTUUID=ebe8bee2-4f27-4e4e-a93e-8d74430439c6 ro console=tty1 console=ttyS0 nvme_core.io_timeout=4294967295 panic=-1
+sched_ext_config: CONFIG_SCHED_CLASS_EXT=y
+sched_ext_state: disabled
+clang: Ubuntu clang version 21.1.8 (6ubuntu1)
+gcc: gcc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+bpftool: bpftool v7.7.0
+bpftrace: bpftrace v0.25.0
+postgres: psql (PostgreSQL) 18.6 (Ubuntu 18.6-0ubuntu0.26.04.1)
+stress_ng: stress-ng, version 0.20.01 (gcc 15.2.0, x86_64 Linux 7.0.0-1018-aws)
+scx_alas_rev: 1838ab1
+schbench_rev: v1.0-29-g6300b8f
+scx_rev: v1.1.4
+linux_src: linux-7.0
