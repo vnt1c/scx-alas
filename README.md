@@ -1,152 +1,94 @@
 # scx-alas: Adaptive-Boost LAS
 
 A Linux CPU scheduler written from scratch as a [sched_ext](https://docs.kernel.org/scheduler/sched-ext.html)
-BPF program, plus a userspace loader with a feedback controller. It is a course project for CSE 506
-(Operating Systems) at Stony Brook University, Fall 2026.
+BPF program, with a userspace controller that tunes its wakeup priority online to meet a p99
+wakeup-latency target. Course project for CSE 506 (Operating Systems), Stony Brook University, Fall 2026.
 
-**Question:** can a scheduler tune its own wakeup priority online to meet an explicit wakeup-latency
-target, instead of using a fixed boost that operators rarely retune?
+![Architecture of scx_alas](results/ec2/full/figures/fig_arch.png)
 
-## Policy
+## How it works
 
-- **Ordering by decayed attained service (LAS).** Each task's score is its recent CPU time, halved
-  every half-life `h`. The runnable task with the lowest score runs next.
-- **Weights.** Running for `dt` adds `dt * 100 / weight` to the score, so nice values and cgroup
-  weights give proportional CPU shares.
-- **Wakeup placement.** A waking task is placed at `max(score, front - B)`, where `front` is about
-  the lowest score among runnable tasks. It can jump at most `B` ahead of the queue. New tasks start
-  at `front`.
-- **Starvation bound.** Any task that has waited longer than `T_max` runs next, whatever its score.
-- **Adaptive head start.** The BPF side records every wakeup latency into a histogram. Every 100 ms
-  the loader reads the p99 and adjusts `B` with AIMD: if the smoothed p99 is above target, it adds
-  a step to `B`; if it is clearly below target, it multiplies `B` by a factor below 1. Without a
-  target, `B` stays fixed, which gives the ablation baseline.
+- **Ordering.** Each task's score is its CPU time, decayed with a 1 s half-life. The runnable task with
+  the lowest score runs next (decayed least attained service). Nice values give proportional shares.
+- **Head start `B`.** A waking task is placed at `max(score, front - B)`, at most `B` ahead of the
+  queue, and may preempt a running task with a higher score.
+- **Controller.** The BPF side records runnable-to-running latency in a histogram, optionally for one
+  cgroup only. Every 100 ms the loader reads the p99 and adjusts `B` with AIMD. Without a target, `B`
+  stays fixed.
+- **Stable queue keys.** sched_ext fixes a task's queue key at insertion, so scores use forward decay:
+  new charges are scaled up instead of old scores scaled down, and queued keys never go stale.
+- **Starvation bound.** Tasks waiting longer than `T_max` (250 ms) move to an urgent queue.
 
-```
-            +---------------------- BPF (kernel) ----------------------+
- wakeup --> | enqueue: decay, place at max(s, front - B), vtime DSQ    |
-            | running: record wakeup latency --> histogram map         |
-            +-------------------------------------------^--------------+
-                         |  read every 100 ms           | write boost_ns
-                         v                              |
-            +------------------- loader (userspace) -------------------+
-            | p99 of window -> EWMA -> AIMD step -> clamp to [min,max] |
-            +----------------------------------------------------------+
-```
+## Results
 
-## Implementation notes
+On a 96-CPU EC2 c7i.metal-24xl (Linux 7.0), 5 runs per configuration, compared with EEVDF,
+scx_simple, scx_flash and fixed values of `B`:
 
-- **Decay without stale keys.** sched_ext vtime DSQs fix a task's key at insert time, so naive
-  lazy decay would compare scores decayed to different moments. This scheduler goes the other way:
-  it scales every new charge up by `m(t) = 2^((t - gen_start) / h)`, so every queued key decays by
-  the same factor and comparisons stay valid. `m` comes from a 65-entry Q16 table with linear
-  interpolation plus a shift. It uses only integers and passes the verifier, with relative error
-  about 2e-5 ([src/decay.h](src/decay.h)).
-- **Generations.** To keep keys bounded, time is split into generations of 16 half-lives. Two DSQs
-  alternate by generation parity. A switch happens only once the older DSQ is empty, and is claimed
-  with a single CAS. A task's score is shifted down by 16 bits for each generation it missed, when
-  it is next touched.
-- **Starvation scan.** At most every `T_max / 2`, one CPU walks the DSQs and moves overdue tasks
-  to a FIFO urgent DSQ that dispatch serves first. The worst-case wait is about
-  `1.5 * T_max + slice`.
-- **Wakeup preemption.** Each CPU publishes the score of its running task. A waking task checks its
-  previous CPU and one random CPU, and kicks whichever has the higher running score if the waking
-  task sorts lower.
-- **Measuring one application.** `--target-cgroup` gives the controller a second histogram limited
-  to one cgroup. Without it, a batch job's own wakeups would dominate the system-wide p99.
-- **Shared, host-tested logic.** The decay math, histogram and controller are header-only. The
-  same code is compiled into the BPF program or the loader and into host unit tests.
+- The controller settles within 0.4 s of a load change and keeps 90–97% of 100 ms intervals under a
+  feasible target, without being told where the right `B` is.
+- On most workloads a large fixed `B` costs nothing, so the controller matches it but cannot beat it.
+- On hackbench at 96 CPUs, `B` trades throughput for latency. The controller reaches the default
+  setting's latency in 24–33% less time, but not as fast as a hand-tuned `B`: its 5 ms step is too
+  coarse.
+- The single shared queue is the main scaling cost: at parity with EEVDF at 8 CPUs, about 6×
+  slower on hackbench at 96.
 
-## Status
+Full numbers and verdicts: [docs/RESULTS.md](docs/RESULTS.md).
+Summaries: [results/ec2/full/summary/](results/ec2/full/summary/).
 
-Built and tested on a 4-vCPU arm64 VM (kernel 7.0). The fixed-B scheduler, starvation bound,
-wakeup preemption and controller all work. The performance evaluation on bare-metal EC2 is in
-progress. The VM numbers below are correctness checks, not performance claims:
+## Build and run
 
-| Check | Result |
-|---|---|
-| CPU-time ratio, nice 0 vs nice 5 (expected 3.06) | 2.97 (EEVDF: 3.05) |
-| Max wait with `T_max` = 250 ms under 8 wakers + 1 hog on one CPU | 312 ms |
-| Probe p99 wakeup latency with CPU hogs, B = 0 / 20 ms / 1 s | 510 / 54 / 25 us |
-| Same at B = 20 ms without preemption; EEVDF | 18.9 ms; 958 us |
-| Controller, target 150 us, median smoothed p99 over the last 5 s | 39 us (start B = 0), 11 us (start B = 1 s) |
-
-Known limitations:
-
-- On the VM, p99 as a function of `B` is a step: about 470 us below 0.1 ms and about 20 us above.
-  No `B` puts p99 near the target, so the controller sawtooths below it. A real latency/throughput
-  tradeoff has to be shown on bare metal with cache-sensitive batch work.
-- Wakeup preemption can preempt lock holders. On schbench's spin locks this costs about 24%
-  throughput, against about 8% for EEVDF.
-- A single pair of global DSQs may become a bottleneck at high core counts.
-
-## Requirements
-
-- Linux with `CONFIG_SCHED_CLASS_EXT=y` and BTF (`/sys/kernel/btf/vmlinux`). Developed on 7.0.
-- clang (BPF target), gcc, make, bpftool, libbpf, libelf, zlib.
-- For the tests: stress-ng, hackbench (`rt-tests`), and optionally
-  [schbench](https://git.kernel.org/pub/scm/linux/kernel/git/mason/schbench.git).
-
-## Build
+Needs Linux with `CONFIG_SCHED_CLASS_EXT=y` and BTF, clang, gcc, make, bpftool, libbpf, libelf, zlib.
 
 ```sh
-make            # build/scx_alas, build/probe, build/waker
-make test       # host unit tests (no root, no sched_ext needed)
-make vmlinux    # regenerate vmlinux.h after a kernel change
+make               # build/scx_alas, plus the probe and waker test tools
+make test          # host unit tests, no root needed
+
+sudo ./build/scx_alas                          # fixed B = 20 ms
+sudo ./build/scx_alas --target-us 500 \
+     --target-cgroup /sys/fs/cgroup/app        # adapt B to hold the app's p99 under 500 us
 ```
 
-`vmlinux.h` is generated from the running kernel's BTF on first build and is not tracked.
+`vmlinux.h` is generated from the running kernel on first build (`make vmlinux` regenerates it).
+Ctrl-C detaches the scheduler. `--help` lists all options. Times are in microseconds.
 
-## Run
+## Reproducing the evaluation
 
 ```sh
-sudo ./build/scx_alas                       # fixed B = 20 ms
-sudo ./build/scx_alas --boost 5000          # fixed B = 5 ms
-sudo ./build/scx_alas --target-us 150 \
-     --target-cgroup /sys/fs/cgroup/app     # adapt B to hold the app's p99 at 150 us
+eval/setup/ec2_setup.sh                        # packages, kernel source, baselines, sanity tests
+eval/run.sh --plan --rate 4.284                # list runs, estimated hours and cost
+sudo eval/run.sh                               # full matrix, 5 reps -> results/full/
+python3 eval/summarize.py results/full         # CSV summaries and plots
+python3 eval/figures.py results/full           # paper figures
 ```
 
-Ctrl-C detaches the scheduler and prints totals. Main options (times in microseconds):
-
-| Option | Default | Meaning |
-|---|---|---|
-| `--slice` | 20000 | time slice |
-| `--half-life` | 1000000 | score half-life `h` |
-| `--tmax` | 250000 | starvation bound `T_max` |
-| `--boost` | 20000 | `B`, or its starting value with `--target-us` |
-| `--no-preempt` | off | never preempt on wakeup |
-| `--target-us` | off | p99 target; turns the controller on |
-| `--target-cgroup` | all tasks | cgroup v2 directory whose wakeups the controller measures |
-| `--stats-interval MS` | 1000 | per-window latency and counter line, 0 = off |
-| `--csv`, `--ctl-log` | off | per-window stats and per-tick controller CSVs |
-
-`--help` lists the controller tuning options (`--ctl-step`, `--ctl-factor`, `--ctl-low`,
-`--ctl-alpha`, `--min-samples`, `--boost-min`, `--boost-max`, `--ctl-interval`).
+Resumable, and validates each run as it finishes. Instance choice and costs are in
+[eval/EC2_GUIDE.md](eval/EC2_GUIDE.md). The raw runs behind `results/ec2/full/` (31 MB) are not
+in the repository.
 
 ## Tests
 
-Host unit tests run with `make test`. The system tests load the scheduler, need root, and fail if
-it is ejected or restarted:
+`make test` runs the host unit tests for the decay math, histogram and controller. The system
+tests need root and fail if the scheduler is ejected:
 
 | Script | Checks |
 |---|---|
 | `tests/smoke.sh` | survives hackbench and stress-ng |
 | `tests/weight.sh` | CPU share follows nice weight |
 | `tests/starve.sh` | the `T_max` bound holds |
-| `tests/latency.sh` | wakeup histogram agrees with schbench |
-| `tests/sweep_boost.sh` | latency and throughput across fixed `B`, with and without preemption, against EEVDF |
-| `tests/controller.sh` | the controller meets a p99 target from both B = 0 and B = 1 s |
+| `tests/latency.sh` | the latency histogram agrees with schbench |
+| `tests/controller.sh` | the controller meets a p99 target starting from B = 0 and B = 1 s |
 
 ## Layout
 
 ```
-src/scx_alas.bpf.c   BPF scheduler (struct_ops "alas")
-src/scx_alas.c       loader, stats, controller loop
-src/decay.h          fixed-point decay, shared with tests
-src/hist.h           log-linear latency histogram, shared with tests
-src/ctl.h            AIMD controller, shared with tests
-tests/               unit tests, system tests, workload tools (probe, waker)
-include/scx/         sched_ext headers from Linux v7.0 tools/sched_ext/include
+src/           BPF scheduler, loader, and shared headers (decay, histogram, controller)
+tests/         unit tests, system tests, workload tools (probe, waker)
+eval/          evaluation harness: run.sh, configs, workloads, summaries, figures
+eval/sweeps/   design-time parameter sweeps (B, preemption guard)
+results/       EC2 summaries and paper figures
+docs/          RESULTS.md
+include/       sched_ext headers from Linux v7.0
 ```
 
 ## License

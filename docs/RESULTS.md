@@ -1,6 +1,6 @@
 # scx-alas: results for the write-up
 
-This file is the source of truth for the paper's numbers and conclusions. Every number below comes from the EC2 full run unless stated otherwise. CLAUDE.md is the development log: it also has VM and short-pass numbers, which must not go in the paper (see "Numbers not to use").
+This file is the source of truth for the paper's numbers and conclusions. Every number below comes from the EC2 full run unless stated otherwise. Numbers from the development VM and the EC2 short pass are not results (see "Numbers not to use").
 
 Paper title: **Adaptive-Boost LAS: A Self-Tuning Wakeup Scheduler Using sched_ext** (CSE 506, Fall 2026, individual project).
 
@@ -367,7 +367,7 @@ Each dispatch costs about 85–92 µs at 96 CPUs because they all contend for th
 - One machine type; 5 reps; short workload durations (60–120 s).
 
 ## 8. Numbers not to use in the paper
-- **sched-vm numbers** (4 vCPU arm64 VM): `results/vmfull` and any "VM" or "short" figures in CLAUDE.md. Use them only to describe design-time choices: the G sweep, the sync-waker fix, and the hackbench diagnosis at 4 CPUs.
+- **sched-vm numbers** (4 vCPU arm64 VM): `results/vmfull` and any other "VM" or "short" figures. Use them only to describe design-time choices: the G sweep, the sync-waker fix, and the hackbench diagnosis at 4 CPUs.
 - **The EC2 short pass** (`results/ec2/ec2short`, 5 s runs, tinyconfig): mixed and kbuild were uncontended there.
 - **The mixed pilot** (`results/ec2/ec2pilot`): used only to pick the mixed targets.
 - **Probe numbers from before the timer-slack setting** (VM only). The EC2 runs postdate it.
@@ -376,6 +376,8 @@ Each dispatch costs about 85–92 µs at 96 CPUs because they all contend for th
 - **`summarize.py`'s proposed mixed targets** (1157 / 614 µs): they were computed after the full run. The runs used 953 / 511.
 
 ## 9. Plots (`results/ec2/full/summary/`)
+These PNGs are not tracked in git; `python3 eval/summarize.py results/ec2/full` regenerates them from the raw runs. The paper figures (PDF) are tracked in `results/ec2/full/figures/` and come from `eval/figures.py` and `eval/fig_arch.py`.
+
 | File | Shows |
 |---|---|
 | `tradeoff_mixed_schbench.png`, `tradeoff_mixed_probe.png` | mixed: latency p99 vs build time per config (the fixed-B curve with the controller points) |
