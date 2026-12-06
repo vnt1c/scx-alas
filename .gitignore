@@ -1,3 +1,15 @@
 build/
 vmlinux.h
-results/
+__pycache__/
+
+results/*
+!results/ec2/
+results/ec2/*
+!results/ec2/full/
+results/ec2/full/*
+!results/ec2/full/machine_info.txt
+!results/ec2/full/summary/
+results/ec2/full/summary/*.png
+!results/ec2/full/figures/
+results/ec2/full/figures/*.png
+!results/ec2/full/figures/fig_arch.png
