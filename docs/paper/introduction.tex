@@ -26,14 +26,15 @@ rule~\cite{aimd, feedback} to keep the measured p99 under a target specified by 
 
 Our contributions are:
 \begin{itemize}
-  \item a decayed-LAS scheduler for sched\_ext with a tunable wakeup head start
+  \item a decayed-LAS scheduler for sched\_ext with a tunable wakeup head start;
   \item an online controller that sets the head start from measured p99 wakeup latency;
   \item an evaluation of the scheduler on a 96-CPU machine against EEVDF, scx\_simple, 
-  scx\_flash, and the same scheduler at fixed values of $B$
+  scx\_flash, and the same scheduler at fixed values of $B$.
 \end{itemize}
 
-The answer is a qualified yes. On every workload with a feasible target the controller
-settles within 0.4\,s and keeps 90--97\% of control intervals under target, finding a
+The answer is a qualified yes. After a load change the controller
+meets its target within 0.4\,s, and on every workload with a feasible target it keeps
+90--97\% of control intervals under target, finding a
 good value of $B$ without being told where it lies. Only one workload, hackbench at 96
 CPUs, makes a large $B$ costly; there the controller reaches the latency of the default
 fixed setting in 24--33\% less run time, but it does not match a fixed $B$ tuned for that

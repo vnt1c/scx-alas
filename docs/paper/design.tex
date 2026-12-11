@@ -7,7 +7,7 @@ userspace controller, about 1600 lines of C in total.
 \subsection{Scores and Ordering}
 A task's \emph{score} is its CPU time, decayed with a half-life $h = 1$\,s. Running for
 $\Delta t$ adds $\Delta t \cdot 100 / w$, where $w$ is the task's weight, so nice values
-give proportional CPU shares. The runnable task with the lowest score runs next.
+give proportional CPU shares.  The runnable task with the lowest score runs next.
 
 \paragraph{Keeping queue keys comparable.} Waiting tasks sit in a vtime DSQ keyed by score.
 Keys are fixed at insertion, but decayed scores keep shrinking, so keys inserted at
@@ -43,20 +43,14 @@ about 395\,ms.
 
 \subsection{Latency Measurement and Controller}
 When a woken task starts running, the scheduler records its runnable-to-running time in a
-per-CPU histogram map (12.5\% resolution). A second histogram records only tasks in a chosen
-cgroup, because when a batch job runs beside an interactive one, the system-wide p99 is
-dominated by the batch job's wakeups. This excludes interrupt delivery and idle exit, which
-happen before a task is runnable, so applications see somewhat more.
+per-CPU histogram map (12.5\% resolution). This excludes interrupt delivery and idle exit,
+which happen before a task is runnable, so applications see somewhat more. A second
+histogram records only tasks in a chosen cgroup, because when a batch job runs beside an
+interactive one, the system-wide p99 is dominated by the batch job's wakeups.
 
 Every 100\,ms the controller reads the histogram, computes that interval's p99, and smooths
 it with an exponentially weighted moving average ($\alpha = 0.5$). If the smoothed p99 is
 above the target $T$, it adds 5\,ms to $B$; below $0.8\,T$, it multiplies $B$ by 0.9; in
-between it holds, which damps the sawtooth. Intervals with fewer than 200 samples are
+between it holds. This dead band damps the sawtooth. Intervals with fewer than 200 samples are
 merged with the next. $B$ lives in a BPF global variable, so it changes without a reload.
 With the controller off, $B$ is fixed: a built-in ablation.
-
-\paragraph{Deviations from the proposal.} We added wakeup preemption, the controller's dead
-band, smoothing, and the minimum sample count, and the controller measures one cgroup rather
-than the whole system. Weights come from nice values only, not cgroup \texttt{cpu.weight}.
-We dropped per-LLC queues because the test machine has a single LLC, and instead measure
-dispatch cost against CPU count.

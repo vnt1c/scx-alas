@@ -2,8 +2,8 @@
 \label{sec:discussion}
 
 \paragraph{When does an adaptive $B$ help?} Only when $B$ has a cost. On most workloads a
-large fixed $B$ is free, so the controller can at best match it, and our hypothesis that it
-would beat every fixed $B$ under a load change is not supported. On hackbench it beat the
+large fixed $B$ is free, so the controller can at best match it; we expected it to beat every fixed $B$ under a
+load change, and it does not. On hackbench it beat the
 default without knowing where the knee was, but not a tuned $B$. Its value is robustness on
 workloads nobody tuned for.
 
@@ -17,5 +17,5 @@ maximum, so operators need a tool that reports the feasible range.
 \paragraph{Scalability and limitations.} At 96 CPUs the single queue costs more than any
 policy choice. Per-LLC queues would not help on this single-LLC machine; per-core queues
 with work stealing would, at the cost of exact global ordering. We used one machine, 5
-repetitions, and 60--120\,s runs; the pgbench gap is an unmeasured hypothesis; and the
-50\,\textmu s preemption guard was chosen on the VM.
+repetitions, and 60--120\,s runs. The 50\,\textmu s preemption guard was tuned on a 4-CPU
+VM and not retuned for 96 CPUs.
