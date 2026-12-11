@@ -152,7 +152,7 @@ def draw(out, dark=False):
     line(ax, [(18.5, 16.5), (18.5, 5), (82.5, 5), (82.5, 8.0)])
     line(ax, [(38.5, 24), (38.5, 33.3), (82.5, 33.3), (82.5, 32.0)], color=C["MUTED"],
          dashed=True)
-    ax.text(60, 33.8, "preempt a running task if the waker's score is lower", ha="center",
+    ax.text(60, 33.8, "preempt a running task if the waking task's score is lower", ha="center",
             va="bottom", fontsize=BODY_PT, color=C["MUTED"])
     ax.text(40, 5.8, "idle CPU found: run on it directly", ha="center", va="bottom",
             fontsize=BODY_PT, color=C["MUTED"])

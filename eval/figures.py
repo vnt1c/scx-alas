@@ -246,7 +246,7 @@ def fig_controller_trace(groups, out):
     jump = next((rows[i] for i in range(1, len(rows)) if rows[i]["action"] == "up"
                  and rows[i - 1]["boost"] < 1000 and rows[i]["t"] > 25), None)
     if jump:
-        b2.annotate("one +5 ms step overshoots the knee", (jump["t"], jump["boost"] / 1000),
+        b2.annotate("+5 ms steps overshoot the knee", (jump["t"], jump["boost"] / 1000),
                     xytext=(0.5, 0.96), textcoords="axes fraction", ha="center", va="top",
                     arrowprops=dict(arrowstyle="-", linewidth=0.5, shrinkB=2))
     ps.panel_label(a1, "a")
