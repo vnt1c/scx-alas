@@ -11,16 +11,11 @@ wakeup-latency target.
 
 ## How it works
 
-- **Ordering.** Each task's score is its CPU time, decayed with a 1 s half-life. The runnable task with
-  the lowest score runs next (decayed least attained service). Nice values give proportional shares.
-- **Head start `B`.** A waking task is placed at `max(score, front - B)`, at most `B` ahead of the
-  queue, and may preempt a running task with a higher score.
-- **Controller.** The BPF side records runnable-to-running latency in a histogram, optionally for one
-  cgroup only. Every 100 ms the loader reads the p99 and adjusts `B` with AIMD. Without a target, `B`
-  stays fixed.
-- **Stable queue keys.** sched_ext fixes a task's queue key at insertion, so scores use forward decay:
-  new charges are scaled up instead of old scores scaled down, and queued keys never go stale.
-- **Starvation bound.** Tasks waiting longer than `T_max` (250 ms) move to an urgent queue.
+- **Ordering.** Each task's score is its CPU time, decayed with a 1 s half-life. The runnable task with the lowest score runs next (decayed least attained service). Nice values give proportional shares.
+- **Head start `B`.** A waking task is placed at `max(score, front - B)`, at most `B` ahead of the queue, and is allowed to preempt a running task with a higher score.
+- **Controller.** The BPF side records runnable-to-running latency in a histogram, optionally for one cgroup only. Every 100 ms the loader reads the smoothed p99 and adjusts `B` with AIMD. Without a target, `B` stays fixed.
+- **Stable queue keys.** sched_ext fixes a task's queue key at insertion, so scores use forward decay (Cormode et al., 2009): new charges are scaled up instead of old scores scaled down.
+- **Starvation bound.** Tasks waiting longer than `T_max` (250 ms) move to an urgent queue, which is served first when a CPU is idle and requests a task.
 
 ## Results
 
@@ -41,46 +36,30 @@ Summaries: [results/ec2/full/summary/](results/ec2/full/summary/).
 
 ## Build and run
 
-Needs Linux with `CONFIG_SCHED_CLASS_EXT=y` and BTF, clang, gcc, make, bpftool, libbpf, libelf, zlib.
+Requirements: Linux with `CONFIG_SCHED_CLASS_EXT=y` and BTF, clang, gcc, make, bpftool, libbpf, libelf, zlib.
 
 ```sh
 make               # build/scx_alas, plus the probe and waker test tools
 make test          # host unit tests, no root needed
 
-sudo ./build/scx_alas                          # fixed B = 20 ms
+sudo ./build/scx_alas                          # default fixed B = 20 ms
 sudo ./build/scx_alas --target-us 500 \
-     --target-cgroup /sys/fs/cgroup/app        # adapt B to hold the app's p99 under 500 us
+     --target-cgroup /sys/fs/cgroup/app        # adapt B to keep the app's p99 under 500 us
 ```
 
-`vmlinux.h` is generated from the running kernel on first build (`make vmlinux` regenerates it).
-Ctrl-C detaches the scheduler. `--help` lists all options. Times are in microseconds.
+`vmlinux.h` is generated from the running kernel on first build (`make vmlinux` regenerates it). Ctrl-C detaches the scheduler. `--help` lists all options.
 
 ## Reproducing the evaluation
 
 ```sh
-eval/setup/ec2_setup.sh                        # packages, kernel source, baselines, sanity tests
+eval/setup/ec2_setup.sh                        # packages, kernel source, baselines
 eval/run.sh --plan --rate 4.284                # list runs, estimated hours and cost
-sudo eval/run.sh                               # full matrix, 5 reps -> results/full/
+sudo eval/run.sh                               # full matrix, 5 rounds -> results/full/
 python3 eval/summarize.py results/full         # CSV summaries and plots
-python3 eval/figures.py results/full           # paper figures
+python3 eval/figures.py results/full           # manuscript figures
 ```
 
-Resumable, and validates each run as it finishes. Instance choice and costs are in
-[eval/EC2_GUIDE.md](eval/EC2_GUIDE.md). The raw runs behind `results/ec2/full/` (31 MB) are not
-in the repository.
-
-## Tests
-
-`make test` runs the host unit tests for the decay math, histogram and controller. The system
-tests need root and fail if the scheduler is ejected:
-
-| Script | Checks |
-|---|---|
-| `tests/smoke.sh` | survives hackbench and stress-ng |
-| `tests/weight.sh` | CPU share follows nice weight |
-| `tests/starve.sh` | the `T_max` bound holds |
-| `tests/latency.sh` | the latency histogram agrees with schbench |
-| `tests/controller.sh` | the controller meets a p99 target starting from B = 0 and B = 1 s |
+Resumable, and validates each run as it finishes. Instance choice and costs are in [eval/EC2_GUIDE.md](eval/EC2_GUIDE.md). The raw runs behind `results/ec2/full/` (31 MB) are not in the repository.
 
 ## Layout
 
