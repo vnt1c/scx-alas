@@ -4,10 +4,8 @@ A Linux CPU scheduler written from scratch as a [sched_ext](https://docs.kernel.
 BPF program, with a userspace controller that tunes its wakeup priority online to meet a p99
 wakeup-latency target.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="results/ec2/full/figures/fig_arch_dark.png">
-  <img alt="Architecture of scx_alas" src="results/ec2/full/figures/fig_arch.png">
-</picture>
+![Architecture of scx_alas](results/ec2/full/figures/fig_arch.png#gh-light-mode-only)
+![Architecture of scx_alas](results/ec2/full/figures/fig_arch_dark.png#gh-dark-mode-only)
 
 ## How it works
 
